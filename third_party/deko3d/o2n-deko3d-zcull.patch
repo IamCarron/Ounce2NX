@@ -1,0 +1,13 @@
+--- a/source/maxwell/gpu_3d_zcull.cpp
++++ b/source/maxwell/gpu_3d_zcull.cpp
+@@ -24,4 +24,10 @@
+ 	out.layerSize = (out.width * out.height + zcullInfo.pixel_squares_by_aliquots - 1) / zcullInfo.pixel_squares_by_aliquots;
+ 	out.imageSize = out.layerSize * out.depth;
+ 	out.totalSize = zcullInfo.region_header_size + out.imageSize * zcullInfo.region_byte_multiplier + zcullInfo.subregion_header_size;
++
++	// Ounce2NX: ZcullLayerSizeAliquots takes 16 bits; a larger value (an
++	// 8192x8192 depth target: 0x10000) stops the GPU channel with a method
++	// error. Switch 1 NVN writes the low 16 bits of the layer size (its
++	// image size goes in shifted left by 16, as here).
++	out.layerSize &= 0xFFFF;
+ }

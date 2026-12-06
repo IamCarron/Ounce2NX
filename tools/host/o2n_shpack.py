@@ -1,0 +1,465 @@
+"""Builds a shader pack (include/o2n/nvn_pack.h) from translated shaders.
+
+usage: python3 -I tools/host/o2n_shpack.py [--part-mib N] [--base PACK] <out.pack> <dksh dir>:<meta dir> [...]
+       python3 -I tools/host/o2n_shpack.py --sbuf-table <out.sbuf> <pack> <meta dir> [...]
+
+Each input pair names a folder of DKSH modules (<key>.dksh, one program each,
+as uam writes them) and a folder of the translator's resource files
+(<key>.json: stage, cbufs, textures, images, sbufs). Keys are 16 hex digits.
+When a key is in several inputs, the first input that has a valid module
+wins, so list reruns first. --base PACK (it and its parts) adds every entry
+of an existing pack whose key no input has, unchanged: a fix pack is updated
+with a few rebuilt modules without the folders it was made from.
+
+A pack larger than --part-mib (default 3584: below FAT32's 4 GiB file limit
+and the format's 32-bit offsets) is written as several parts, each a complete
+pack of consecutive keys: <out>, then <out without .pack>.1.pack, .2.pack, and
+so on (O2N_PACK_PARTS in include/o2n/nvn_pack.h). Stale higher parts from an
+earlier build are removed.
+
+The pack holds code translated from a game's shaders: it is game data. Write
+it outside the source tree and never commit it.
+
+Binding rules (resource file -> pack):
+  cbufs     {binding, slot}: slot is the hardware constant bank the shader
+            reads, stored as it is. The runtime maps it: banks 3 and up are
+            the game's uniform buffer slots (bank - 3), bank 1 the shader's
+            own constants (the c1 segment of its code), bank 0 the driver's,
+            bank 2 its texture handle tables.
+  sbufs     {binding, slot, cb_slot, cb_offset}: the translator's slot only
+            numbers a shader's storage buffers in order of first use; the
+            game's slot is where the buffer's descriptor (16 bytes) is in
+            bank 0: from word 196 for compute, from word 68 + 64 * s for
+            graphics stage s (vertex 0, tess control 1, tess evaluation 2,
+            geometry 3, fragment 4). The pack stores the game's slot.
+            Inferred from the game's shaders and binds: compute matches the
+            binds of a captured frame, the graphics bases are unverified.
+  textures  {binding, handle, array, cbuf_slot}: handle is a word offset into
+            the driver constant buffer; combined texture slot r is at byte
+            0x20 + 8r. Bindless textures (cbuf_slot >= 0) are not bound.
+  images    same, image slot r at byte 0x120 + 8r.
+  A texture whose handle is an image slot (TXQ on an image handle) is stored
+  with slot 0x80 | r: the runtime binds that image's handle as the texture.
+  A texture whose handle is made from other words of bank 2 (separate
+  textures from byte 0x168, separate samplers from 0x568, a texture word
+  alone) is stored as a bank 2 record {binding, kind, texture word offset,
+  sampler word offset or ID} (include/o2n/nvn_pack.h O2nPackC2Tex). The
+  game's whole texture and sampler pools (array of 4096 or more) need no
+  binding: the runtime binds the pools themselves.
+
+--sbuf-table: packs written before storage slots were mapped hold the
+translator's order instead. This writes the corrections for such a pack
+(include/o2n/nvn_pack.h, O2N_SBUF_NAME): for each entry with storage
+buffers, the resource file whose pairs match the entry's gives the game's
+slots; entries already right are left out. The runtime applies the table
+when it loads a shader; a slot of 0xff leaves that binding unbound.
+"""
+import json
+import os
+import struct
+import sys
+
+MAGIC = b"O2NSHPK1"
+DKSH_MAGIC = 0x48534B44
+DK_STAGE = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4, "cs": 5}
+MAX_TEX, MAX_IMG, MAX_BUF = 32, 8, 16
+TEX_FROM_IMAGE = 0x80  # include/o2n/nvn_pack.h O2N_PACK_TEX_FROM_IMAGE
+PACK_GS_PASSTHROUGH = 0x01  # O2N_PACK_GS_PASSTHROUGH (entry flags)
+# src/runtime/nvn_dk.c: the first queue's scratch per warp is the largest
+# graphics need in the pack (O2nPackHeader.gfx_scratch, include/o2n/nvn_pack.h),
+# aligned, at least the other queues' and at most QUEUE_SCRATCH_CEIL; a compute
+# shader that needs more runs on the big-scratch queue, up to BIG_SCRATCH_MAX.
+SMALL_SCRATCH, QUEUE_SCRATCH_CEIL, BIG_SCRATCH_MAX = 0x2000, 0x20000, 0x100000
+SCRATCH_ALIGN = 0x200  # DK_PER_WARP_SCRATCH_MEM_ALIGNMENT
+PACK_SCRATCH_SET = 0x80000000  # O2N_PACK_SCRATCH_SET
+
+
+# Bank 2, the driver's texture handle tables (include/o2n/nvn_pack.h O2N_PACK_C2_*):
+# one handle word every 8 bytes up to C2_END. Records: {binding, kind, tex, samp}.
+C2_BANK, C2_END = 2, 0x968
+C2_ALONE, C2_SAMP_IMM = 0, 3
+POOL_ARRAY = 4096  # a texture or sampler array this long is the game's whole pool
+
+
+def c2_texture(t):
+    """(kind, texture word byte offset, sampler word byte offset or ID) of a texture whose
+    handle is made from bank 2 words, or None. The translator's handle packs the two
+    word offsets and the handle type (its TextureHandle.PackOffsets), and cbuf_slot the
+    banks of the two words (PackSlots; below 0 both are the default bank, 2)."""
+    cs, h = t.get("cbuf_slot", -1), t["handle"] & 0xFFFFFFFF
+    o0, o1, kind = h & 0x3FFF, (h >> 14) & 0x3FFF, h >> 28
+    if cs < 0:
+        tb = sb = C2_BANK
+    else:
+        tb = cs & 0xFFFF
+        sb = (cs >> 16) - 1 if cs >> 16 else tb
+    if tb != C2_BANK or kind > C2_SAMP_IMM or 4 * o0 + 4 > C2_END:
+        return None
+    if kind == C2_ALONE:
+        return kind, 4 * o0, 0
+    if kind == C2_SAMP_IMM:
+        return kind, 4 * o0, o1
+    if sb != C2_BANK or 4 * o1 + 4 > C2_END:
+        return None
+    return kind, 4 * o0, 4 * o1
+
+
+def slot_of(handle, base, limit):
+    off = 4 * handle - base
+    if off < 0 or off % 8:
+        return None
+    s = off // 8
+    return s if s < limit else None
+
+
+# Uniform pairs name the hardware constant bank (include/o2n/nvn_pack.h): 0 the
+# driver's, 1 the shader's own constants, 2 the driver's texture handle tables,
+# 3 + s the game's uniform slot s < 16.
+CBUF_BANKS = 3 + 16
+
+
+def buffers(lst):
+    """The {binding, bank} pairs the runtime can bind, and how many it cannot."""
+    ok = [(c["binding"], c["slot"]) for c in lst
+          if 0 <= c.get("binding", -1) < MAX_BUF and 0 <= c.get("slot", -1) < CBUF_BANKS]
+    return ok, len(lst) - len(ok)
+
+
+SBUF_BASE = {"vs": 68, "hs": 132, "ds": 196, "gs": 260, "ps": 324, "cs": 196}  # words
+# Compute's uniform buffer table, words 132.. (0x210 + 16 r, where the translator
+# maps a Switch 2 compute shader's uniform entries): reads through it are uniform
+# buffer r, bound as storage (include/o2n/nvn_pack.h O2N_PACK_SBUF_FROM_UBO).
+UBO_TABLE_CS = 132
+SBUF_FROM_UBO = 0x40
+SBUF_MAGIC = b"O2NSBUF1"
+
+
+def sbuf_slot(stage, b):
+    """The game's storage buffer slot of a translator sbuf entry (SBUF_FROM_UBO | r
+    for a compute uniform slot read through global memory), or None."""
+    if b.get("cb_slot", -1) != 0:
+        return None
+    o = b.get("cb_offset", -1)
+    if stage == "cs" and UBO_TABLE_CS <= o < SBUF_BASE["cs"]:
+        return SBUF_FROM_UBO | (o - UBO_TABLE_CS) // 4 if (o - UBO_TABLE_CS) % 4 == 0 else None
+    off = o - SBUF_BASE[stage]
+    if off < 0 or off % 4:
+        return None
+    s = off // 4
+    return s if s < MAX_BUF else None
+
+
+def storage(stage, lst):
+    """The {binding, game slot} pairs the runtime can bind, and how many it cannot."""
+    ok = []
+    for b in lst:
+        s = sbuf_slot(stage, b)
+        if s is not None and 0 <= b.get("binding", -1) < MAX_BUF:
+            ok.append((b["binding"], s))
+    return ok, len(lst) - len(ok)
+
+
+def scratch_of(dksh):
+    """per_warp_scratch_sz of the module's program (deko3d dksh.h)."""
+    po = struct.unpack_from("<I", dksh, 16)[0]
+    return struct.unpack_from("<I", dksh, po + 20)[0] if po + 24 <= len(dksh) else 0
+
+
+def entry(meta, dksh):
+    """(pack entry, bindless textures/images skipped, other bindings dropped)."""
+    st = DK_STAGE[meta["stage"]]
+    cb, dropped_cb = buffers(meta.get("cbufs", []))
+    sb, dropped_sb = storage(meta["stage"], meta.get("sbufs", []))
+    dropped = dropped_cb + dropped_sb
+    tx, im, c2, skipped = [], [], [], 0
+    for t in meta.get("textures", []):
+        if t.get("array", 1) >= POOL_ARRAY:
+            continue
+        bound = t.get("cbuf_slot", -1) < 0
+        s = slot_of(t["handle"], 0x20, MAX_TEX) if bound else None
+        if s is None:
+            si = slot_of(t["handle"], 0x120, MAX_IMG) if bound else None
+            if si is not None and t.get("array", 1) <= 1 and t["binding"] < MAX_TEX:
+                tx.append((t["binding"], TEX_FROM_IMAGE | si))
+                continue
+            rec = c2_texture(t)
+            n = max(1, t.get("array", 1))
+            if rec and (n == 1 or rec[0] == C2_ALONE):
+                kind, to, so = rec
+                for i in range(n):
+                    if t["binding"] + i < MAX_TEX and to + 8 * i + 4 <= C2_END:
+                        c2.append((t["binding"] + i, kind, to + 8 * i, so))
+                    else:
+                        dropped += 1
+                continue
+            if bound:
+                dropped += 1
+            else:
+                skipped += 1
+            continue
+        for i in range(max(1, t.get("array", 1))):
+            if t["binding"] + i < MAX_TEX and s + i < MAX_TEX:
+                tx.append((t["binding"] + i, s + i))
+            else:
+                dropped += 1
+    for t in meta.get("images", []):
+        bound = t.get("cbuf_slot", -1) < 0
+        s = slot_of(t["handle"], 0x120, MAX_IMG) if bound else None
+        if s is None or t["binding"] >= MAX_IMG:
+            if bound:
+                dropped += 1
+            else:
+                skipped += 1
+            continue
+        im.append((t["binding"], s))
+    flags = PACK_GS_PASSTHROUGH if meta.get("gs_passthrough") else 0
+    hdr = struct.pack("<7Bx", st, len(cb), len(tx), len(im), len(sb), flags, len(c2))
+    pairs = b"".join(struct.pack("<2B", b, s) for b, s in cb + tx + im + sb)
+    body = hdr + pairs + b"".join(struct.pack("<2B2H", *r) for r in c2)
+    body += b"\0" * (-len(body) % 8)
+    return body + dksh, skipped, dropped
+
+
+def valid_dksh(d):
+    if len(d) < 24:
+        return False
+    magic, hsize, csize, code, _po, count = struct.unpack_from("<6I", d)
+    return magic == DKSH_MAGIC and hsize == 24 and count == 1 and code and csize + code <= len(d)
+
+
+MAX_PARTS = 8  # include/o2n/nvn_pack.h O2N_PACK_PARTS
+
+
+def part_name(out, n):
+    if n == 0:
+        return out
+    base = out[:-5] if out.endswith(".pack") else out
+    return "%s.%d.pack" % (base, n)
+
+
+def gfx_scratch(blobs):
+    """The most scratch per warp any graphics module among the entries needs."""
+    return max([scratch_of(entry_dksh(b)) for b in blobs if b[0] != DK_STAGE["cs"]] or [0])
+
+
+def queue_scratch(gfx):
+    """The first queue's scratch per warp for a pack whose largest graphics
+    module needs gfx (the runtime's pack_open)."""
+    a = (gfx + SCRATCH_ALIGN - 1) & ~(SCRATCH_ALIGN - 1)
+    return min(max(a, SMALL_SCRATCH), QUEUE_SCRATCH_CEIL)
+
+
+def write_part(path, keys, blobs):
+    off = 16 + 16 * len(keys)
+    index, data = [], []
+    for k, b in zip(keys, blobs):
+        pad = -off % 8
+        if pad:
+            data.append(b"\0" * pad)
+            off += pad
+        index.append(struct.pack("<QII", int(k, 16), off, len(b)))
+        data.append(b)
+        off += len(b)
+    if off >= 1 << 32:
+        sys.exit("pack part over 4 GiB")
+    with open(path + ".tmp", "wb") as f:
+        f.write(MAGIC + struct.pack("<II", len(keys), PACK_SCRATCH_SET | gfx_scratch(blobs)))
+        f.write(b"".join(index))
+        f.write(b"".join(data))
+    os.replace(path + ".tmp", path)
+    return off
+
+
+def pack_entries(path):
+    """(key, stage name, cbufs, sbufs) of every entry with storage buffers in a
+    pack and its later parts."""
+    names = {v: k for k, v in DK_STAGE.items()}
+    for n in range(MAX_PARTS):
+        p = path if n == 0 else part_name(path, n)
+        if not os.path.exists(p):
+            break
+        with open(p, "rb") as f:
+            magic, count = f.read(8), struct.unpack("<I", f.read(8)[:4])[0]
+            if magic != MAGIC:
+                sys.exit("%s: not a shader pack" % p)
+            index = [struct.unpack_from("<QII", f.read(16)) for _ in range(count)]
+            for key, off, _size in index:
+                f.seek(off)
+                st, ncb, ntx, nim, nsb = struct.unpack("<5B3x", f.read(8))
+                if not nsb:
+                    continue
+                pairs = f.read(2 * (ncb + ntx + nim + nsb))
+                sb = [tuple(pairs[i:i + 2]) for i in range(2 * (ncb + ntx + nim), len(pairs), 2)]
+                yield "%016x" % key, names[st], sb
+
+
+def sbuf_table(out, pack, metas):
+    """Writes the storage slot corrections for a pack (see --sbuf-table)."""
+    rows, unmatched, right = [], 0, 0
+    for key, stage, sb in pack_entries(pack):
+        fix = None
+        for m in metas:
+            mp = os.path.join(m, key + ".json")
+            if not os.path.exists(mp):
+                continue
+            meta = json.load(open(mp))
+            lst = [b for b in meta.get("sbufs", []) if 0 <= b.get("binding", -1) < MAX_BUF and
+                   0 <= b.get("slot", -1) < MAX_BUF]
+            if sorted((b["binding"], b["slot"]) for b in lst) != sorted(sb):
+                continue
+            fix = []
+            for b in lst:
+                s = sbuf_slot(stage, b)
+                fix.append((b["binding"], 0xFF if s is None else s))
+            break
+        if fix is None:
+            unmatched += 1
+        elif sorted(fix) == sorted(sb):
+            right += 1
+        else:
+            rows.append((int(key, 16), sorted(fix)))
+    rows.sort()
+    with open(out + ".tmp", "wb") as f:
+        f.write(SBUF_MAGIC + struct.pack("<II", len(rows), 0))
+        for key, fix in rows:
+            pairs = b"".join(struct.pack("<2B", b, s) for b, s in fix)
+            f.write(struct.pack("<QB7x", key, len(fix)) + pairs + b"\0" * (32 - len(pairs)))
+    os.replace(out + ".tmp", out)
+    print("%s: %d correction(s); %d entr(ies) already right, %d without a matching resource "
+          "file" % (out, len(rows), right, unmatched))
+
+
+def base_entries(path):
+    """{key: raw entry} of a pack and its later parts."""
+    out = {}
+    for n in range(MAX_PARTS):
+        p = path if n == 0 else part_name(path, n)
+        if not os.path.exists(p):
+            if n == 0:
+                sys.exit("%s: no such pack" % p)
+            break
+        with open(p, "rb") as f:
+            magic, count = f.read(8), struct.unpack("<I", f.read(8)[:4])[0]
+            if magic != MAGIC:
+                sys.exit("%s: not a shader pack" % p)
+            index = [struct.unpack_from("<QII", f.read(16)) for _ in range(count)]
+            for key, off, size in index:
+                f.seek(off)
+                out.setdefault("%016x" % key, f.read(size))
+    return out
+
+
+def entry_dksh(blob):
+    """The DKSH module inside a pack entry."""
+    ncb, ntx, nim, nsb, _flags, nc2 = struct.unpack_from("<6B", blob, 1)
+    return blob[(8 + 2 * (ncb + ntx + nim + nsb) + 6 * nc2 + 7) & ~7:]
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--sbuf-table"]:
+        if len(args) < 4:
+            sys.exit(__doc__)
+        sbuf_table(args[1], args[2], args[3:])
+        return
+    part_bytes = 3584 << 20
+    base = None
+    while args[:1] in (["--part-mib"], ["--base"]) and len(args) > 1:
+        if args[0] == "--part-mib":
+            part_bytes = int(args[1]) << 20
+        else:
+            base = args[1]
+        args = args[2:]
+    if len(args) < 2 or part_bytes <= 0:
+        sys.exit(__doc__)
+    out, pairs = args[0], args[1:]
+    chosen = {}
+    for p in pairs:
+        dk, meta = p.split(":", 1)
+        for name in sorted(os.listdir(dk)):
+            if not name.endswith(".dksh"):
+                continue
+            key = name[:-5]
+            if key in chosen or len(key) != 16:
+                continue
+            mp = os.path.join(meta, key + ".json")
+            if not os.path.exists(mp):
+                continue
+            d = open(os.path.join(dk, name), "rb").read()
+            if not valid_dksh(d):
+                continue
+            chosen[key] = (json.load(open(mp)), d)
+    kept = {}
+    if base:
+        kept = {k: b for k, b in base_entries(base).items() if k not in chosen}
+    keys = sorted(set(chosen) | set(kept), key=lambda k: int(k, 16))
+    if not keys:
+        sys.exit("no shaders")
+    stage_name = {v: k for k, v in DK_STAGE.items()}
+    stages = {}
+    blobs, skipped, dropped, worst, big, refused = [], 0, 0, (-1, ""), [], []
+    scratch = {}
+    for k in keys:
+        if k in kept:
+            b = kept[k]
+            dk, stages[k] = entry_dksh(b), stage_name.get(b[0], "?")
+        else:
+            b, s, d = entry(*chosen[k])
+            skipped += s
+            dropped += d
+            dk, stages[k] = chosen[k][1], chosen[k][0]["stage"]
+        blobs.append(b)
+        scratch[k] = scratch_of(dk)
+        worst = max(worst, (scratch[k], k))
+    queue = queue_scratch(gfx_scratch(blobs))
+    for k in keys:
+        if scratch[k] > queue:
+            if stages[k] == "cs" and scratch[k] <= BIG_SCRATCH_MAX:
+                big.append(k)
+            else:
+                refused.append(k)
+    # Consecutive keys per part; each part stays under part_bytes.
+    parts, cur, size = [], [], 16
+    for i, b in enumerate(blobs):
+        need = 16 + len(b) + 8
+        if cur and size + need > part_bytes:
+            parts.append(cur)
+            cur, size = [], 16
+        cur.append(i)
+        size += need
+    parts.append(cur)
+    if len(parts) > MAX_PARTS:
+        sys.exit("%d parts needed; the runtime reads at most %d" % (len(parts), MAX_PARTS))
+    off = 0
+    for n, idx in enumerate(parts):
+        psize = write_part(part_name(out, n), [keys[i] for i in idx], [blobs[i] for i in idx])
+        off += psize
+        if len(parts) > 1:
+            print("%s: part %d, %d shaders, %.1f MiB" % (part_name(out, n), n, len(idx),
+                                                       psize / 2**20))
+    for n in range(len(parts), MAX_PARTS):
+        if os.path.exists(part_name(out, n)):
+            os.remove(part_name(out, n))
+    by = {}
+    for k in keys:
+        by[stages[k]] = by.get(stages[k], 0) + 1
+    print("%s: %d shaders (%s), %.1f MiB; %d bindless texture/image binding(s) not bound" % (
+        out, len(keys), ", ".join("%s %d" % kv for kv in sorted(by.items())), off / 2**20,
+        skipped))
+    if kept:
+        print("%d shader(s) kept from %s, %d from the inputs" % (len(kept), base, len(chosen)))
+    if dropped:
+        print("%d binding(s) outside the runtime's slot ranges were dropped" % dropped)
+    print("largest scratch per warp: 0x%x (%s)" % worst)
+    print("the first queue's scratch: 0x%x per warp (%d MiB on 2 x 128 warps)" % (
+        queue, queue * 256 >> 20))
+    if big:
+        print("%d compute shader(s) need more than 0x%x per warp: the runtime runs them on "
+              "its big-scratch queue (%s)" % (len(big), queue, " ".join(big)))
+    if refused:
+        print("%d shader(s) need more scratch than the runtime allows: refused at load (%s)" % (
+            len(refused), " ".join(refused)))
+
+
+if __name__ == "__main__":
+    main()

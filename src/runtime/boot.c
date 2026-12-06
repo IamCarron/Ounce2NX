@@ -1,0 +1,2143 @@
+#include "o2n/boot.h"
+
+#include <switch.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "o2n/arena.h"
+#include "o2n/commit.h"
+#include "o2n/commit_boot.h"
+#include "o2n/diagfile.h"
+#include "o2n/fpsblock.h"
+#include "o2n/reclaim.h"
+#include "o2n/dump.h"
+#include "o2n/gate.h"
+#include "o2n/gamelog.h"
+#include "o2n/gfx.h"
+#include "o2n/hook.h"
+#include "o2n/zerofill.h"
+#include "o2n/ipc.h"
+#include "o2n/layout.h"
+#include "o2n/loader.h"
+#include "o2n/log.h"
+#include "o2n/movie.h"
+#include "o2n/vdec.h"
+#include "o2n/npdm.h"
+#include "o2n/nso.h"
+#include "o2n/rewrite.h"
+#include "o2n/s2only.h"
+#include "o2n/nro.h"
+#include "o2n/pgate.h"
+#include "o2n/upscale.h"
+#include "o2n/romfs_io.h"
+#include "o2n/stall.h"
+#include "o2n/util.h"
+#include "o2n/version.h"
+
+/* The commit the runtime was built from (app/Makefile writes it; "-dirty"
+   with uncommitted changes), so a log names its build. */
+#if __has_include("o2n_commit.h")
+#include "o2n_commit.h"
+#else
+#define O2N_COMMIT "unknown"
+#endif
+
+#define STACK_GUARD 0x4000
+#define CODE_GUARD 0x10000
+#define SUPERVISOR_PRIORITY 24
+#define STATUS_EVERY_NS 5000000000ULL
+
+/* Where the profile's patches find code: the boot modules (g_b.lay at
+   g_b.dst) and the code cave. */
+typedef struct {
+    uint64_t cave_addr;
+    uint32_t cave_bytes;
+} BootText;
+
+typedef struct {
+    O2nDump dump;
+    O2nNpdm npdm;
+    O2nArenaLayout lay;
+    O2nRewriteOptions opt;
+    uint64_t src, dst;
+    uint64_t stack_src, stack_dst, stack_size;
+    uint64_t extra;
+    uint64_t record; /* video recording buffer (O2N_VIDEO_CAPTURE_BYTES), 0 if none */
+    uint64_t cave, cave_size; /* the profile's code cave (o2n/patch.h), 0 if none */
+    BootText text;
+    /* Profile patches of modules loaded at run time (ldr:ro applies them). */
+    const O2nPatch *nro_patches;
+    uint32_t nro_patch_count;
+    bool heap, code_mapped, stack_mapped;
+} Boot;
+
+static Boot g_b;
+/* The probe veneers' entries: game.ini's probes, then its present gate at
+   g_gate_slot and its scene GPU time hook at g_load_slot (O2N_PROBE_SLOTS:
+   none). */
+static O2nPatch g_probes[O2N_PROBE_SLOTS];
+static uint32_t g_probe_n, g_gate_slot = O2N_PROBE_SLOTS, g_load_slot = O2N_PROBE_SLOTS;
+/* Runtime address of the SDK's vibration "Nx compatible" flag, 0 if none. */
+static uint64_t g_vib_flag;
+static O2nGameBoot g_game_boot;
+
+static const char *const k_stop_names[] = {"none",       "exit",    "break",
+                                           "crash",      "bad svc", "returned",
+                                           "retry loop", "unimplemented", "out of memory",
+                                           "GPU driver out of memory"};
+
+static uint8_t *read_file(const char *path, size_t *len, size_t limit)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return NULL;
+    }
+    struct stat sb;
+    if (fstat(fileno(f), &sb) != 0 || sb.st_size <= 0) {
+        fclose(f);
+        return NULL;
+    }
+    size_t want = (size_t)sb.st_size;
+    if (limit && want > limit) {
+        want = limit;
+    }
+    uint8_t *buf = malloc(want);
+    if (buf && fread(buf, 1, want, f) != want) {
+        free(buf);
+        buf = NULL;
+    }
+    fclose(f);
+    *len = (size_t)sb.st_size; /* full size, even when only a prefix was read */
+    return buf;
+}
+
+static void cleanup(void)
+{
+    uint32_t rc;
+    if (g_b.stack_mapped) {
+        rc = svcUnmapMemory((void *)(uintptr_t)g_b.stack_dst, (void *)(uintptr_t)g_b.stack_src,
+                            g_b.stack_size);
+        if (R_FAILED(rc)) {
+            O2N_ERR("cleanup: unmap stack: 0x%x", rc);
+            g_b.heap = false;
+        }
+        g_b.stack_mapped = false;
+    }
+    if (g_b.code_mapped) {
+        for (uint32_t m = 0; m < g_b.lay.count; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            rc = o2n_loader_unmap_module(g_b.dst + ml->offset, g_b.src + ml->offset, &ml->hdr,
+                                         ml->size);
+            if (R_FAILED(rc)) {
+                O2N_ERR("cleanup: unmap %s: 0x%x", ml->name, rc);
+                g_b.heap = false;
+            }
+        }
+        uint32_t self_rc;
+        Handle self = o2n_loader_self(&self_rc);
+        rc = svcUnmapProcessCodeMemory(self, g_b.dst + g_b.lay.patch_offset,
+                                       g_b.src + g_b.lay.patch_offset, g_b.lay.patch_size);
+        if (R_FAILED(rc)) {
+            O2N_ERR("cleanup: unmap patch area: 0x%x", rc);
+            g_b.heap = false;
+        }
+        g_b.code_mapped = false;
+    }
+    if (g_b.heap) {
+        rc = o2n_heap_set_extra(0, NULL);
+        if (R_FAILED(rc)) {
+            O2N_ERR("cleanup: shrink heap: 0x%x", rc);
+        }
+        g_b.heap = false;
+    }
+    o2n_gate_reset();
+}
+
+/* One game.ini entry hook (game_log, probe) at g's module offset, as veneer
+   `index` to target: the module must exist, the offset be in its text and
+   the word there (as rewritten) be g's. Returns 0, or -1 with err set. */
+/* The runtime address of a module's text, or of the profile's code cave
+   (cave_addr), and its size in bytes; 0 if there is no such module. */
+static uint64_t module_text(const char *name, uint64_t cave_addr, uint32_t cave_bytes,
+                            uint32_t *size)
+{
+    if (strcmp(name, O2N_PATCH_CAVE) == 0) {
+        if (size) {
+            *size = cave_addr ? cave_bytes : 0;
+        }
+        return cave_addr;
+    }
+    for (uint32_t m = 0; m < g_b.lay.count; m++) {
+        const O2nModuleLayout *ml = &g_b.lay.mod[m];
+        if (strcmp(ml->name, name) == 0) {
+            if (size) {
+                *size = ml->hdr.seg[0].size;
+            }
+            return g_b.dst + ml->offset;
+        }
+    }
+    return 0;
+}
+
+static uint64_t boot_text(void *ctx, const char *name, uint32_t *size)
+{
+    const BootText *bt = ctx;
+    return module_text(name, bt->cave_addr, bt->cave_bytes, size);
+}
+
+/* Profile patch words a probe sits on (patch_under): written into the image
+   before the probe, so its veneer runs the patched instruction, and left out
+   when the profile's patches are applied (drop_prewritten). */
+#define PREWRITTEN_MAX 4
+static const O2nPatch *g_prewritten[PREWRITTEN_MAX];
+static uint32_t g_nprewritten;
+
+/* The profile patch, always on and not a branch, that turns the word have at
+   g's place into the word g names (a present gate needs a register the game
+   does not hold there: one title's gate stores a bit its patches take out
+   of a word). NULL when there is none. */
+static const O2nPatch *patch_under(const O2nGameInfo *gi, const O2nPatch *g, uint32_t have)
+{
+    for (uint32_t i = 0; gi && i < gi->patch_count; i++) {
+        const O2nPatch *p = &gi->patch[i];
+        if (!p->option && !p->branch && p->offset == g->offset && p->old_word == have &&
+            p->new_word == g->old_word && strcmp(p->module, g->module) == 0) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+/* Leaves the patches written for probes (g_prewritten) out of use. */
+static uint32_t drop_prewritten(O2nPatch *use, uint32_t n)
+{
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        bool done = false;
+        for (uint32_t j = 0; j < g_nprewritten; j++) {
+            const O2nPatch *p = g_prewritten[j];
+            done |= use[i].offset == p->offset && use[i].old_word == p->old_word &&
+                    use[i].new_word == p->new_word && strcmp(use[i].module, p->module) == 0;
+        }
+        if (!done) {
+            use[k++] = use[i];
+        }
+    }
+    return k;
+}
+
+static int install_at_entry(const char *what, const O2nPatch *g, uint32_t index, uint64_t target,
+                            bool probe, const O2nGameInfo *gi, O2nRewriteTarget *t, char *err,
+                            size_t errsz)
+{
+    const O2nModuleLayout *ml = NULL;
+    for (uint32_t m = 0; m < g_b.lay.count; m++) {
+        if (strcmp(g_b.lay.mod[m].name, g->module) == 0) {
+            ml = &g_b.lay.mod[m];
+        }
+    }
+    if (!ml) {
+        o2n_snprintf(err, errsz, "%s %s+0x%x: the game has no module %s", what, g->module,
+                     g->offset, g->module);
+        return -1;
+    }
+    uint8_t *img = (uint8_t *)(uintptr_t)(g_b.src + ml->offset);
+    uint64_t text = ml->hdr.seg[0].size;
+    if (g->offset >= text) {
+        o2n_snprintf(err, errsz, "%s %s+0x%x: not in its text", what, g->module, g->offset);
+        return -1;
+    }
+    uint32_t have = o2n_rd32(img + g->offset);
+    if (have != g->old_word) {
+        const O2nPatch *p = probe ? patch_under(gi, g, have) : NULL;
+        if (!p || g_nprewritten == PREWRITTEN_MAX) {
+            o2n_snprintf(err, errsz, "%s %s+0x%x: the word there is 0x%08x, not 0x%08x", what,
+                         g->module, g->offset, have, g->old_word);
+            return -1;
+        }
+        o2n_wr32(img + g->offset, p->new_word);
+        g_prewritten[g_nprewritten++] = p;
+        O2N_INFO("%s %s+0x%x: on the word of the profile's patch (0x%08x -> 0x%08x), written "
+                 "first",
+                 what, g->module, g->offset, p->old_word, p->new_word);
+    }
+    char why[112];
+    bool ok = probe ? o2n_hook_install_probe_at(img, text, g_b.dst + ml->offset, t, g->offset,
+                                                index, target, why, sizeof(why))
+                    : o2n_hook_install_at(img, text, g_b.dst + ml->offset, t, g->offset, index,
+                                          target, why, sizeof(why));
+    if (!ok) {
+        o2n_snprintf(err, errsz, "%s %s+0x%x: %s", what, g->module, g->offset, why);
+        return -1;
+    }
+    return 0;
+}
+
+/* The movie decoder's hooks (movie.c), installed only when every
+   movie::Decoder method and every SDK function it calls is found: the game
+   must never mix the SDK's decoder with the runtime's. Returns the number
+   installed, 0 when the game has no movie decoder (or not all of it), -1
+   with err set when a patch failed. */
+static int install_movie(O2nRewriteTarget *t, char *err, size_t errsz)
+{
+    uint32_t found = 0;
+    const char *missing = NULL;
+    for (uint32_t i = 0; i < g_o2n_movie_hook_count; i++) {
+        bool any = false;
+        for (uint32_t m = 0; m < g_b.lay.count && !any; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            any = o2n_hook_find((const uint8_t *)(uintptr_t)(g_b.src + ml->offset), ml->size,
+                                &ml->hdr, g_o2n_movie_hooks[i].name) != 0;
+        }
+        found += any;
+        if (!any && !missing) {
+            missing = g_o2n_movie_hooks[i].name;
+        }
+    }
+    if (!found) {
+        O2N_INFO("movie: the game has no movie::Decoder");
+        return 0;
+    }
+    if (missing) {
+        O2N_ERR("movie: %u of %u movie::Decoder functions found (no %s); the SDK's decoder "
+                "stays, and it needs the Switch 2's video decoder",
+                found, g_o2n_movie_hook_count, missing);
+        return 0;
+    }
+    O2nMovieSdk sdk;
+    memset(&sdk, 0, sizeof(sdk));
+    for (uint32_t i = 0; i < g_o2n_movie_sym_count; i++) {
+        const O2nMovieSym *y = &g_o2n_movie_syms[i];
+        uint64_t addr = 0;
+        for (uint32_t m = 0; m < g_b.lay.count && !addr; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            const uint8_t *img = (const uint8_t *)(uintptr_t)(g_b.src + ml->offset);
+            uint64_t off = y->object ? o2n_hook_find_object(img, ml->size, &ml->hdr, y->name)
+                                     : o2n_hook_find(img, ml->size, &ml->hdr, y->name);
+            addr = off ? g_b.dst + ml->offset + off : 0;
+        }
+        if (!addr && !y->optional) {
+            O2N_ERR("movie: the game does not define %s, which the runtime's decoder calls; the "
+                    "SDK's decoder stays, and it needs the Switch 2's video decoder",
+                    y->name);
+            return 0;
+        }
+        if (!addr) {
+            O2N_INFO("movie: optional SDK function %s not found", y->name);
+        }
+        memcpy((uint8_t *)&sdk + y->off, &addr, sizeof(addr));
+    }
+    o2n_movie_set_sdk(&sdk);
+    bool hooked[32] = {false};
+    if (g_o2n_movie_hook_count > sizeof(hooked) / sizeof(hooked[0])) {
+        snprintf(err, errsz, "movie: %u hooks, flags for %u", g_o2n_movie_hook_count,
+                 (unsigned)(sizeof(hooked) / sizeof(hooked[0])));
+        return -1;
+    }
+    int total = 0;
+    for (uint32_t m = 0; m < g_b.lay.count; m++) {
+        const O2nModuleLayout *ml = &g_b.lay.mod[m];
+        int n = o2n_hook_install((uint8_t *)(uintptr_t)(g_b.src + ml->offset), ml->size,
+                                 &ml->hdr, g_b.dst + ml->offset, t, g_o2n_movie_hooks,
+                                 g_o2n_movie_hook_count, hooked, err, errsz);
+        if (n < 0) {
+            char tmp[160];
+            snprintf(tmp, sizeof(tmp), "%s: %s", ml->name, err);
+            snprintf(err, errsz, "%s", tmp);
+            return -1;
+        }
+        if (n > 0) {
+            O2N_INFO("%-8s %d movie decoder hook(s) installed", ml->name, n);
+        }
+        total += n;
+    }
+    return total;
+}
+
+/* An SDK symbol's runtime address in any module, or 0. */
+static uint64_t find_sym(const char *name, bool object)
+{
+    for (uint32_t m = 0; m < g_b.lay.count; m++) {
+        const O2nModuleLayout *ml = &g_b.lay.mod[m];
+        const uint8_t *img = (const uint8_t *)(uintptr_t)(g_b.src + ml->offset);
+        uint64_t off = object ? o2n_hook_find_object(img, ml->size, &ml->hdr, name)
+                              : o2n_hook_find(img, ml->size, &ml->hdr, name);
+        if (off) {
+            return g_b.dst + ml->offset + off;
+        }
+    }
+    return 0;
+}
+
+/* The nn::codec video decoder (vdec.c): whether the game defines every
+   required entry point and every SDK function the decoder calls. With log,
+   says what is missing. */
+static bool vdec_complete(bool log)
+{
+    uint32_t found = 0, required = 0;
+    const char *missing = NULL;
+    for (uint32_t i = 0; i < g_o2n_vdec_hook_count; i++) {
+        if (g_o2n_vdec_hook_optional[i]) {
+            continue;
+        }
+        required++;
+        if (find_sym(g_o2n_vdec_hooks[i].name, false)) {
+            found++;
+        } else if (!missing) {
+            missing = g_o2n_vdec_hooks[i].name;
+        }
+    }
+    if (!found) {
+        if (log) {
+            O2N_INFO("vdec: the game has no nn::codec video decoder");
+        }
+        return false;
+    }
+    if (missing) {
+        if (log) {
+            O2N_ERR("vdec: %u of %u nn::codec decoder functions found (no %s); the SDK's "
+                    "decoder stays, and it needs the Switch 2's decoder service",
+                    found, required, missing);
+        }
+        return false;
+    }
+    for (uint32_t i = 0; i < g_o2n_vdec_sym_count; i++) {
+        if (!find_sym(g_o2n_vdec_syms[i].name, g_o2n_vdec_syms[i].object) &&
+            !g_o2n_vdec_syms[i].optional) {
+            if (log) {
+                O2N_ERR("vdec: the game does not define %s, which the runtime's decoder calls; "
+                        "the SDK's decoder stays",
+                        g_o2n_vdec_syms[i].name);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The nn::codec video decoder's hooks: all of them or none (vdec_complete).
+   Returns the number installed, 0 when not installed, -1 with err set when
+   a patch failed. */
+static int install_vdec(O2nRewriteTarget *t, char *err, size_t errsz)
+{
+    if (!vdec_complete(true)) {
+        return 0;
+    }
+    O2nVdecSdk sdk;
+    memset(&sdk, 0, sizeof(sdk));
+    for (uint32_t i = 0; i < g_o2n_vdec_sym_count; i++) {
+        const O2nHookSym *y = &g_o2n_vdec_syms[i];
+        uint64_t addr = find_sym(y->name, y->object);
+        memcpy((uint8_t *)&sdk + y->off, &addr, sizeof(addr));
+    }
+    o2n_vdec_set_sdk(&sdk);
+    bool hooked[128] = {false};
+    if (g_o2n_vdec_hook_count > sizeof(hooked) / sizeof(hooked[0])) {
+        snprintf(err, errsz, "vdec: %u hooks, flags for %u", g_o2n_vdec_hook_count,
+                 (unsigned)(sizeof(hooked) / sizeof(hooked[0])));
+        return -1;
+    }
+    int total = 0;
+    for (uint32_t m = 0; m < g_b.lay.count; m++) {
+        const O2nModuleLayout *ml = &g_b.lay.mod[m];
+        int n = o2n_hook_install((uint8_t *)(uintptr_t)(g_b.src + ml->offset), ml->size,
+                                 &ml->hdr, g_b.dst + ml->offset, t, g_o2n_vdec_hooks,
+                                 g_o2n_vdec_hook_count, hooked, err, errsz);
+        if (n < 0) {
+            char tmp[160];
+            snprintf(tmp, sizeof(tmp), "%s: %s", ml->name, err);
+            snprintf(err, errsz, "%s", tmp);
+            return -1;
+        }
+        if (n > 0) {
+            O2N_INFO("%-8s %d nn::codec decoder hook(s) installed", ml->name, n);
+        }
+        total += n;
+    }
+    return total;
+}
+
+#define FAIL(...)                                                                                  \
+    do {                                                                                           \
+        snprintf(err, errsz, __VA_ARGS__);                                                         \
+        O2N_ERR("boot failed: %s", err);                                                           \
+        goto fail;                                                                                 \
+    } while (0)
+
+static void log_memory(const char *when)
+{
+    u64 total = 0, used = 0;
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    O2N_INFO("memory %s: total %lu MiB, used %lu MiB, free %lu MiB", when,
+             (unsigned long)(total >> 20), (unsigned long)(used >> 20),
+             (unsigned long)((total - used) >> 20));
+}
+
+/* Resource limits of the application group. pm gives applications 96
+   threads, 0 events, 32 transfer memories and 1 session; the launcher and
+   the game share them. */
+static void log_limits(const char *when)
+{
+    u64 h = 0;
+    if (R_FAILED(svcGetInfo(&h, InfoType_ResourceLimit, INVALID_HANDLE, 0)) || !h) {
+        O2N_INFO("limits %s: unavailable", when);
+        return;
+    }
+    static const char *const names[] = {"memory", "threads", "events", "tmem", "sessions"};
+    char line[160];
+    size_t len = 0;
+    for (int r = LimitableResource_Threads; r <= LimitableResource_Sessions; r++) {
+        s64 cur = -1, max = -1;
+        svcGetResourceLimitCurrentValue(&cur, (Handle)h, (LimitableResource)r);
+        svcGetResourceLimitLimitValue(&max, (Handle)h, (LimitableResource)r);
+        len += (size_t)snprintf(line + len, sizeof(line) - len, " %s %ld/%ld", names[r],
+                                (long)cur, (long)max);
+    }
+    svcCloseHandle((Handle)h);
+    O2N_INFO("limits %s (used/max):%s", when, line);
+}
+
+/* libnx: 0 = for an NSO, keep the applet open until process exit and leave
+   through ISelfController Exit; 2 = close it when appletExit is called. */
+extern u32 __nx_applet_exit_mode;
+
+/* Sends ISelfController Exit; am then ends the process. Returns only if it
+   could not be sent, or if the process is still alive 5 s later. */
+static Result send_exit(Service *self, const char *via)
+{
+    O2N_INFO("sending ISelfController Exit (%s)", via);
+    o2n_logfile_pump();
+    Result rc = serviceDispatch(self, 0);
+    O2N_INFO("ISelfController Exit -> 0x%x; waiting for am to end the process", rc);
+    o2n_logfile_pump();
+    if (R_SUCCEEDED(rc)) {
+        for (int i = 0; i < 50; i++) {
+            svcSleepThread(100000000ULL);
+        }
+        O2N_ERR("am did not end the process within 5 s of Exit");
+    }
+    return rc;
+}
+
+/* am's ISelfController through a new appletOE session, opened by hand.
+   libnx's appletInitialize is not used: it waits for a focus message, which
+   never came when the game had already received it (run 8: the process hung
+   there with a black screen). */
+static Result exit_through_new_session(void)
+{
+    Service ao, proxy, self;
+    Result rc = 0;
+    int tries;
+    /* am frees appletOE's single session once it has seen the game's close. */
+    for (tries = 1; tries <= 40; tries++) {
+        rc = smGetService(&ao, "appletOE");
+        if (R_SUCCEEDED(rc)) {
+            break;
+        }
+        svcSleepThread(25000000ULL);
+    }
+    if (R_FAILED(rc)) {
+        O2N_ERR("appletOE: no session (0x%x after %d tries)", rc, tries);
+        return rc;
+    }
+    /* OpenApplicationProxy: reserved u64 0, pid, process handle. am answers
+       0x19280 while it is not ready; official code retries. */
+    u64 reserved = 0;
+    for (tries = 1; tries <= 40; tries++) {
+        rc = serviceDispatchIn(&ao, 0, reserved, .in_send_pid = true, .in_num_handles = 1,
+                               .in_handles = {CUR_PROCESS_HANDLE}, .out_num_objects = 1,
+                               .out_objects = &proxy);
+        if ((rc & 0x3FFFFF) != 0x19280) {
+            break;
+        }
+        svcSleepThread(25000000ULL);
+    }
+    if (R_FAILED(rc)) {
+        O2N_ERR("appletOE OpenApplicationProxy: 0x%x (%d tries)", rc, tries);
+        return rc;
+    }
+    rc = serviceDispatch(&proxy, 1, .out_num_objects = 1, .out_objects = &self);
+    if (R_FAILED(rc)) {
+        O2N_ERR("IApplicationProxy GetSelfController: 0x%x", rc);
+        return rc;
+    }
+    return send_exit(&self, "new appletOE session");
+}
+
+/* Leave the way an application normally does: through am's ISelfController
+   Exit. A bare svcExitProcess makes the system show "The software was closed
+   because an error occurred" (seen on hardware, also after pm:shell
+   TerminateProcess).
+   First choice: the game's own ISelfController, which the IPC trace follows;
+   no new session is needed (the application may create only one, its sm:
+   connection, which the game holds). If that session is gone (am closes a
+   session on an unknown command), close the game's sessions, reconnect to
+   sm and open appletOE by hand. */
+static void NX_NORETURN leave(void)
+{
+    uint32_t h = 0, id = 0;
+    if (o2n_ipc_find_object(O2N_IF_AM_SELF, &h, &id)) {
+        Service self = {.session = h, .own_handle = 0, .object_id = id, .pointer_buffer_size = 0};
+        char via[64];
+        o2n_snprintf(via, sizeof(via), "the game's session 0x%x, object %u", h, id);
+        send_exit(&self, via);
+    } else {
+        O2N_INFO("the game holds no ISelfController");
+    }
+    uint32_t hs[512];
+    uint32_t n = o2n_ipc_take_all(hs, 512);
+    for (uint32_t k = 0; k < n; k++) {
+        svcCloseHandle(hs[k]);
+    }
+    O2N_INFO("closed %u game sessions; reconnecting to sm to exit through a new am session", n);
+    o2n_logfile_pump();
+    Result rc = o2n_sm_reopen();
+    if (R_SUCCEEDED(rc)) {
+        rc = exit_through_new_session();
+    }
+    O2N_ERR("exit through am failed (0x%x); exiting directly", rc);
+    o2n_logfile_close();
+    svcExitProcess();
+    __builtin_unreachable();
+}
+
+/* Boot watchdog, from the end of the self-tests to the game thread's start.
+   Log lines reach the card only when the launcher's main thread writes them
+   (o2n_logfile_pump), so a stop of that thread in these steps left a log
+   that ended at the clock line and nothing else (one title, with
+   diagnostics on: no crash report either). If the main thread has not
+   started the game 5 s after the self-tests, this thread logs the step it
+   is in, its registers and call chain (paused only to copy them) and writes
+   the log. It changes nothing else. */
+static const char *volatile g_boot_step = "the self-tests";
+static volatile bool g_boot_started;
+static Thread g_boot_wd;
+static bool g_boot_wd_on;
+
+static void boot_step(const char *what)
+{
+    g_boot_step = what;
+    o2n_logfile_pump();
+}
+
+static void boot_wd_main(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 50 && !g_boot_started; i++) {
+        svcSleepThread(100000000LL);
+    }
+    if (g_boot_started) {
+        return;
+    }
+    Handle h = envGetMainThreadHandle();
+    ThreadContext ctx;
+    Result rc = svcSetThreadActivity(h, ThreadActivity_Paused);
+    if (R_SUCCEEDED(rc)) {
+        rc = svcGetThreadContext3(&ctx, h);
+        if (R_SUCCEEDED(rc)) {
+            char pc[48], lr[48];
+            o2n_gate_describe(ctx.pc.x, pc, sizeof(pc));
+            o2n_gate_describe(ctx.lr, lr, sizeof(lr));
+            O2N_ERR("boot: the launcher's main thread is still at \"%s\" 5 s after the "
+                    "self-tests: pc %s, lr %s, call chain:",
+                    g_boot_step, pc, lr);
+            o2n_gate_log_backtrace(O2N_LOG_ERROR, ctx.fp);
+        }
+        svcSetThreadActivity(h, ThreadActivity_Runnable);
+    }
+    if (R_FAILED(rc)) {
+        O2N_ERR("boot: the launcher's main thread is still at \"%s\" 5 s after the "
+                "self-tests (its registers could not be read: 0x%x)",
+                g_boot_step, rc);
+    }
+    o2n_logfile_pump();
+}
+
+static void boot_wd_start(void)
+{
+    g_boot_wd_on = R_SUCCEEDED(threadCreate(&g_boot_wd, boot_wd_main, NULL, NULL, 0x4000, 0x2C,
+                                            -2)) &&
+                   R_SUCCEEDED(threadStart(&g_boot_wd));
+}
+
+static void boot_wd_stop(void)
+{
+    g_boot_started = true;
+    if (g_boot_wd_on) {
+        threadWaitForExit(&g_boot_wd);
+        threadClose(&g_boot_wd);
+        g_boot_wd_on = false;
+    }
+}
+
+/* After the launcher's applet is closed: check, and log, that appletOE has a
+   free session again before the game asks for one. */
+static void probe_applet_free(void)
+{
+    Result rc = 0;
+    int tries;
+    for (tries = 1; tries <= 40; tries++) {
+        Service s;
+        rc = smGetService(&s, "appletOE");
+        if (R_SUCCEEDED(rc)) {
+            serviceClose(&s);
+            break;
+        }
+        svcSleepThread(25000000ULL);
+    }
+    O2N_INFO("appletOE after closing the launcher's applet: 0x%x (try %d)", rc,
+             tries > 40 ? 40 : tries);
+    svcSleepThread(50000000ULL); /* let am see the probe's close too */
+}
+
+static void log_block(const char *what, uint64_t addr)
+{
+    MemoryInfo mi;
+    u32 pi;
+    Result rc = svcQueryMemory(&mi, &pi, addr);
+    O2N_INFO("  %-14s 0x%lx: block 0x%lx+0x%lx type 0x%x perm %x attr %x (0x%x)", what,
+             (unsigned long)addr, (unsigned long)mi.addr, (unsigned long)mi.size, mi.type,
+             mi.perm, mi.attr, rc);
+}
+
+/* Where the heap really is, from every source, right before the game runs. */
+static void log_heap_layout(uint64_t reserve)
+{
+    u64 start = 0, size = 0;
+    svcGetInfo(&start, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&size, InfoType_HeapRegionSize, CUR_PROCESS_HANDLE, 0);
+    uint64_t base = o2n_heap_base();
+    O2N_INFO("heap: launcher base 0x%lx, kernel region 0x%lx+0x%lx, reserve 0x%lx",
+             (unsigned long)base, (unsigned long)start, (unsigned long)size,
+             (unsigned long)reserve);
+    log_block("region start", start);
+    log_block("launcher base", base);
+    log_block("arena source", g_b.src);
+    log_block("stack source", g_b.stack_src);
+    log_block("reserve end-1", base + reserve - 1);
+    log_block("reserve end", base + reserve);
+}
+
+static void log_header(const O2nConfig *cfg, const char *game)
+{
+    u32 hos = hosversionGet();
+    O2N_INFO("Ounce2NX %s runtime (build %s)", O2N_VERSION, O2N_COMMIT);
+    O2N_INFO("firmware %u.%u.%u%s, game folder \"%s\"", HOSVER_MAJOR(hos), HOSVER_MINOR(hos),
+             HOSVER_MICRO(hos), hosversionIsAtmosphere() ? " (Atmosphere)" : "", game);
+    O2N_INFO_LONG("settings: log_level %s, svc_trace %s, ipc_trace %s, boot_stop %s, retry_stop %u, "
+             "overlay %s, video_capture %s, render %ux%u, upscaling %s, dynamic %s, "
+             "dynamic_floor %ux%u, texture_size %u, docked_output %u, fps_limit %u, "
+             "diagnostics %s, draw_timing %s, draw_dump_sticks %s",
+             o2n_level_name(cfg->log_level), o2n_trace_name(cfg->svc_trace),
+             o2n_trace_name(cfg->ipc_trace), o2n_stop_name(cfg->boot_stop), cfg->retry_stop,
+             cfg->overlay ? "on" : "off", cfg->video_capture ? "on" : "off", cfg->render_w,
+             cfg->render_h, cfg->upscaling[0] ? cfg->upscaling : "none",
+             cfg->dynamic ? "on" : "off", cfg->floor_w, cfg->floor_h, cfg->texture_size,
+             cfg->docked_output,
+             cfg->fps_limit, cfg->diagnostics ? "on" : "off", cfg->draw_timing ? "on" : "off",
+             cfg->draw_dump_sticks ? "on" : "off");
+    O2N_INFO("launcher image o2n at 0x%lx..0x%lx, heap base 0x%lx",
+             (unsigned long)g_o2n_self_start, (unsigned long)g_o2n_self_end,
+             (unsigned long)o2n_heap_base());
+    log_memory("at start");
+    log_limits("at start");
+}
+
+static void supervise(Handle game_thread)
+{
+    svcSetThreadPriority(CUR_THREAD_HANDLE, SUPERVISOR_PRIORITY);
+    /* Applications cannot create kernel events (pm's EventCountMax is 0), so
+       the stop reason is polled; the stopping thread parks, so 100 ms of
+       latency costs nothing. */
+    bool main_alive = true;
+    u64 last = armGetSystemTick();
+    for (;;) {
+        if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
+            break;
+        }
+        if (main_alive) {
+            s32 idx = -1;
+            Result rc = svcWaitSynchronization(&idx, &game_thread, 1, o2n_stall_wait_ns());
+            if (R_SUCCEEDED(rc)) {
+                O2N_INFO("game main thread exited; other game threads keep running");
+                main_alive = false;
+            }
+        } else {
+            svcSleepThread(o2n_stall_wait_ns());
+        }
+        o2n_reclaim_tick();
+        o2n_stall_gap_tick();
+        o2n_diagfile_tick(); /* one write of a diagnostic file, if one is queued */
+        if (armTicksToNs(armGetSystemTick() - last) >= STATUS_EVERY_NS) {
+            last = armGetSystemTick();
+            uint32_t keys;
+            uint64_t calls, fails;
+            o2n_ipc_stats(&keys, &calls, &fails);
+            O2N_INFO("status: %lu svc calls, %lu ipc calls (%lu failed, %u distinct), %lu "
+                     "threads created",
+                     (unsigned long)g_o2n_gate_stats.svc_calls, (unsigned long)calls,
+                     (unsigned long)fails, keys,
+                     (unsigned long)g_o2n_gate_stats.threads_created);
+            o2n_ipc_log_busiest();
+            {
+                static char last_census[512];
+                char census[512];
+                uint32_t open;
+                o2n_ipc_session_census(census, sizeof(census), &open);
+                if (strcmp(census, last_census) != 0) {
+                    o2n_strlcpy(last_census, census, sizeof(last_census));
+                    O2N_INFO("status: game sessions: %u open: %s", open, census);
+                }
+            }
+            {
+                static uint64_t last_fs;
+                uint64_t fs_sent, fs_waited;
+                uint32_t fs_longest;
+                o2n_ipc_fs_stats(&fs_sent, &fs_waited, &fs_longest);
+                if (fs_sent != last_fs) {
+                    last_fs = fs_sent;
+                    O2N_INFO("status: game fsp-srv: %lu requests on its one session, %lu sent "
+                             "while another was in flight (longest of those %u us since the "
+                             "last line)",
+                             (unsigned long)fs_sent, (unsigned long)fs_waited, fs_longest);
+                }
+            }
+            {
+                static uint64_t last_reads, last_bytes, last_ticks;
+                uint64_t reads, bytes, ticks = o2n_romfs_io_ticks();
+                o2n_romfs_io_stats(&reads, &bytes);
+                uint64_t longest = o2n_romfs_io_take_max();
+                if (reads != last_reads) {
+                    uint32_t fread, ftotal;
+                    o2n_romfs_io_files(&fread, &ftotal);
+                    O2N_INFO("romfs: %lu reads, %lu KiB since the last status line (%lu KiB "
+                             "each on average) in %lu ms, the longest %lu ms; %u of %u files "
+                             "read so far",
+                             (unsigned long)(reads - last_reads),
+                             (unsigned long)((bytes - last_bytes) >> 10),
+                             (unsigned long)(((bytes - last_bytes) >> 10) / (reads - last_reads)),
+                             (unsigned long)(armTicksToNs(ticks - last_ticks) / 1000000ull),
+                             (unsigned long)(armTicksToNs(longest) / 1000000ull), fread, ftotal);
+                }
+                last_reads = reads;
+                last_bytes = bytes;
+                last_ticks = ticks;
+            }
+            o2n_commit_log_status(false);
+            o2n_gate_phys_status(false);
+            o2n_reclaim_log_status(false);
+            o2n_nvn_mem_status(false);
+            o2n_nvn_pkg_status(false);
+            o2n_stall_tick();
+            /* In case the game's start-up cleared module BSS after boot set
+               the flag. */
+            if (g_vib_flag && !*(volatile uint8_t *)(uintptr_t)g_vib_flag) {
+                *(volatile uint8_t *)(uintptr_t)g_vib_flag = 1;
+                static bool told;
+                if (!told) {
+                    told = true;
+                    O2N_INFO("vibration: the Nx compatible flag was cleared after boot; set "
+                             "again");
+                }
+            }
+        }
+        o2n_logfile_pump();
+    }
+
+    /* Let the stopping thread finish its log lines. */
+    svcSleepThread(50000000ULL);
+    o2n_diagfile_finish(3000000000ULL);
+    const O2nStopInfo *s = &g_o2n_stop;
+    int reason = __atomic_load_n(&s->reason, __ATOMIC_ACQUIRE);
+    char site[48];
+    o2n_gate_describe(s->site, site, sizeof(site));
+    const char *rname = reason >= 0 && reason < (int)O2N_ARRAY_SIZE(k_stop_names)
+                            ? k_stop_names[reason]
+                            : "?";
+    O2N_INFO("game stopped: %s%s%s (code 0x%lx, 0x%lx, 0x%lx) at %s on thread %lu", rname,
+             s->what[0] ? ": " : "", s->what, (unsigned long)s->code, (unsigned long)s->arg0,
+             (unsigned long)s->arg1, site, (unsigned long)s->thread_id);
+
+    O2N_INFO("svc counts:");
+    char line[200];
+    size_t len = 0;
+    for (unsigned n = 0; n < 0x100; n++) {
+        uint64_t c = g_o2n_gate_stats.svc_by_num[n];
+        if (!c) {
+            continue;
+        }
+        len += (size_t)o2n_snprintf(line + len, sizeof(line) - len, " %02x:%lu", n,
+                                    (unsigned long)c);
+        if (len > 150) {
+            O2N_INFO("%s", line);
+            len = 0;
+        }
+    }
+    if (len) {
+        O2N_INFO("%s", line);
+    }
+    uint32_t keys;
+    uint64_t calls, fails;
+    o2n_ipc_stats(&keys, &calls, &fails);
+    O2N_INFO("ipc: %lu calls, %lu failed, %u distinct commands", (unsigned long)calls,
+             (unsigned long)fails, keys);
+    {
+        uint64_t fs_sent, fs_waited;
+        uint32_t fs_longest;
+        o2n_ipc_fs_stats(&fs_sent, &fs_waited, &fs_longest);
+        O2N_INFO("ipc: game fsp-srv: %lu requests on its one session, %lu sent while another "
+                 "was in flight",
+                 (unsigned long)fs_sent, (unsigned long)fs_waited);
+    }
+    o2n_commit_log_status(true);
+    o2n_gate_phys_status(true);
+    o2n_stall_final();
+    o2n_reclaim_log_status(true);
+    o2n_nvn_mem_status(true);
+    o2n_nvn_pkg_status(true);
+    o2n_logfile_pump();
+
+    char summary[300], mem[64] = "";
+    if (g_o2n_gate.lazy) {
+        snprintf(mem, sizeof(mem), " Lazy memory: %lu MiB mapped.",
+                 (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20));
+    }
+    snprintf(summary, sizeof(summary),
+             "Game ran and stopped: %s%s%s at %s (code 0x%lx, 0x%lx). %lu SVCs, %lu IPC calls.%s",
+             rname, s->what[0] ? " " : "", s->what, site, (unsigned long)s->code,
+             (unsigned long)s->arg0,
+             (unsigned long)g_o2n_gate_stats.svc_calls, (unsigned long)calls, mem);
+    o2n_summary_write(summary);
+    O2N_INFO("report written");
+    leave();
+}
+
+/* Handheld clocks, by game.ini's handheld_clocks (the desktop app's choice
+   per game, retail by default).
+   retail: apm's performance configuration 0x92220008, CPU 1020, GPU 460.8
+   and memory 1331.2 MHz (switchbrew PTM services); the console's default
+   for handheld mode runs the GPU at 307.2 MHz. The Switch 1 SDK's
+   nn::oe::SetPerformanceConfiguration takes only 0x10001, 0x20003, 0x20004
+   and 0x92220008, so 0x92220008 is the fastest a retail game can ask for in
+   handheld mode. Confirmed on hardware: apm took it over the default
+   0x20003, and gameplay ran at GPU 461 MHz.
+   memory_1600: 0x92220007, the same with memory at 1600 MHz. It is in the
+   system's list (switchbrew) but not one a game can pick through the SDK.
+   UNVERIFIED on hardware: whether apm takes it, and whether memory then
+   runs at 1600 MHz (the "clocks at boot" line, read from clkrst right after
+   this, shows it in handheld mode). When apm refuses it, or reads back
+   something else, the runtime asks for 0x92220008 instead.
+   system: no request; handheld mode keeps the system's configuration.
+   Only handheld mode (PerformanceMode 0) is set; docked mode keeps the
+   system's choice. A clock tool such as sys-clk still overrides it. The
+   apm sessions stay open for the whole run, so the configuration holds
+   whether or not it outlasts them (unknown). */
+#define HANDHELD_RETAIL_MAX 0x92220008u
+#define HANDHELD_MEMORY_1600 0x92220007u
+
+static const char *clocks_label(u32 conf)
+{
+    return conf == HANDHELD_RETAIL_MAX
+               ? "the retail maximum: CPU 1020, GPU 460.8, memory 1331.2 MHz"
+               : "memory_1600: CPU 1020, GPU 460.8, memory 1600 MHz by the system's list "
+                 "(unverified)";
+}
+
+static void handheld_clocks(const O2nGameInfo *gi)
+{
+    if (gi->clocks_bad_line) {
+        O2N_ERR("%s line %u: handheld_clocks must be retail, memory_1600 or system; retail is "
+                "used",
+                O2N_GAME_INFO_NAME, gi->clocks_bad_line);
+    }
+    Result rc = apmInitialize();
+    if (R_FAILED(rc)) {
+        O2N_ERR("clocks: apm failed (0x%x); handheld mode keeps the system's clocks", rc);
+        return;
+    }
+    u32 was = 0, now = 0;
+    Result grc = apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &was);
+    if (gi->handheld_clocks == O2N_CLOCKS_SYSTEM) {
+        O2N_INFO("clocks: handheld_clocks = system: no request; handheld configuration 0x%x%s",
+                 was, R_SUCCEEDED(grc) ? "" : " (unread)");
+        return;
+    }
+    u32 want = gi->handheld_clocks == O2N_CLOCKS_MEMORY_1600 ? HANDHELD_MEMORY_1600
+                                                             : HANDHELD_RETAIL_MAX;
+    rc = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, want);
+    if (want == HANDHELD_MEMORY_1600) {
+        bool read = R_SUCCEEDED(rc) &&
+                    R_SUCCEEDED(apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &now));
+        if (R_FAILED(rc) || !read || now != want) {
+            if (R_FAILED(rc)) {
+                O2N_ERR("clocks: apm refused handheld configuration 0x%x (0x%x); asking for the "
+                        "retail maximum instead",
+                        want, rc);
+            } else {
+                O2N_ERR("clocks: apm took handheld configuration 0x%x but reads 0x%x%s; asking "
+                        "for the retail maximum instead",
+                        want, now, read ? "" : " (unread)");
+            }
+            want = HANDHELD_RETAIL_MAX;
+            rc   = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, want);
+        }
+    }
+    if (R_FAILED(rc)) {
+        O2N_ERR("clocks: apm refused handheld configuration 0x%x (0x%x); handheld mode keeps "
+                "the system's (0x%x)",
+                want, rc, was);
+        return;
+    }
+    if (R_FAILED(apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &now))) {
+        now = 0;
+    }
+    O2N_INFO("clocks: handheld configuration 0x%x%s -> 0x%x (%s); docked mode keeps the "
+             "system's; a clock tool still overrides it",
+             was, R_SUCCEEDED(grc) ? "" : " (unread)", now, clocks_label(want));
+}
+
+/* Album pictures made 1280x720 (ipc.c): scratch memory from the GPU arena,
+   on the game thread that saves. After the reply the arena's free end goes
+   back to the system. */
+static void ipc_scratch_free(void *p)
+{
+    o2n_gpu_arena_free(p);
+    o2n_gpu_arena_trim();
+}
+
+/* Milliseconds since the console started (the am message lines). */
+static uint64_t uptime_ms(void)
+{
+    return armTicksToNs(armGetSystemTick()) / 1000000ull;
+}
+
+/* The game went to the background (HOME or another applet in front): the
+   frames since the last frame pacing summary are summed up now, so a run
+   ended from HOME still logs its last stretch. On the graphics service
+   thread, and only when its mailbox is free. */
+static void focus_changed(int focus)
+{
+    uint32_t op;
+    if (focus != 3 || !o2n_gfx_service_handle() || o2n_gfx_busy(&op)) {
+        return;
+    }
+    uint32_t rc = o2n_gfx_run(o2n_nvn_window_flush, NULL, 20000);
+    if (rc) {
+        O2N_INFO("frame pacing: no summary of the last frames (0x%x)", rc);
+    }
+}
+
+int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
+             const O2nBootHooks *hooks, char *err, size_t errsz)
+{
+    char path[O2N_PATH_MAX + 32], log_path[O2N_PATH_MAX];
+    uint32_t rc;
+    memset(&g_b, 0, sizeof(g_b));
+    err[0] = 0;
+    if (!envIsNso()) {
+        /* Under hbloader the heap and the NPDM belong to the host process. */
+        snprintf(err, errsz, "the runtime needs the game's installed NSP (this is the NRO build)");
+        return -1;
+    }
+
+    mkdir(O2N_SD_ROOT, 0777);
+    mkdir(O2N_LOG_DIR, 0777);
+    snprintf(log_path, sizeof(log_path), "%s/last.log", O2N_LOG_DIR);
+    /* log_level off: no last.log (the earlier logs stay as they are); the
+       one-line summary for the settings app is still written. */
+    if (cfg->log_level != O2N_LOG_OFF && !o2n_logfile_open(log_path)) {
+        snprintf(err, errsz, "cannot create %s", log_path);
+        return -1;
+    }
+    o2n_log_set_level(cfg->log_level);
+    o2n_logfile_set_mirror(hooks ? hooks->print : NULL);
+    log_header(cfg, game);
+    o2n_logfile_pump();
+
+    /* 1. Self-test. */
+    if (o2n_selftest(err, errsz) != 0) {
+        o2n_summary_write("Self-test failed; see last.log.");
+        o2n_logfile_close();
+        return -1;
+    }
+    if (cfg->boot_stop == O2N_STOP_SELFTEST) {
+        o2n_summary_write("Self-test passed (boot_stop = selftest).");
+        o2n_logfile_close();
+        return 0;
+    }
+
+    /* 2. Dump and NPDM. */
+    if (gi->patch_bad) {
+        FAIL("%s line %u: %u patch line(s) are malformed or over the limit of %u", O2N_GAME_INFO_NAME,
+             gi->patch_bad_line, gi->patch_bad, O2N_PATCH_MAX);
+    }
+    if (gi->option_bad_line) {
+        FAIL("%s line %u: an option must be 'option = <name> on|off <label>' (name: letters, "
+             "digits, '_', one ':' between a group and a value, under %u bytes; label under %u "
+             "bytes; at most %u, each once; one member of a group on by default at most); a "
+             "patch's @<name>, 'note = <name> <text>' (under %u bytes, once per option) and "
+             "'upscale = <group>' (once) must name an option or group declared above",
+             O2N_GAME_INFO_NAME, gi->option_bad_line, O2N_OPTION_NAME_MAX, O2N_OPTION_LABEL_MAX,
+             O2N_OPTION_MAX, O2N_OPTION_NOTE_MAX);
+    }
+    if (gi->patch_count) {
+        O2N_INFO("%u profile patch(es) in %s", gi->patch_count, O2N_GAME_INFO_NAME);
+    }
+    if (gi->code_bad_line) {
+        FAIL("%s line %u: a code line must be 'code = cave+0x<offset> <word> ...' (0x<hex> or "
+             "b:/bl:<module>+0x<offset>, at most %u words, inside the cave, each word once; at "
+             "most %u branches in all)",
+             O2N_GAME_INFO_NAME, gi->code_bad_line, O2N_CODE_LINE_WORDS, O2N_CODE_BRANCH_MAX);
+    }
+    {
+        int clash = o2n_code_clash(&gi->code, gi->patch, gi->patch_count);
+        if (clash >= 0) {
+            FAIL("%s: patch cave+0x%x: a code line sets that word too", O2N_GAME_INFO_NAME,
+                 gi->patch[clash].offset);
+        }
+    }
+    if (gi->gone_line) {
+        const char *why = "";
+        const char *key = o2n_config_gone(gi->gone_key, &why);
+        FAIL("%s line %u: %s is gone: %s; remove the line from the profile and upload it again",
+             O2N_GAME_INFO_NAME, gi->gone_line, key, why);
+    }
+    if (gi->size_old_line) {
+        FAIL("%s line %u: size lines are gone: render sizes are settings now (render, "
+             "upscaling, dynamic, dynamic_floor); remove the size lines and their options "
+             "from the profile and upload it again",
+             O2N_GAME_INFO_NAME, gi->size_old_line);
+    }
+    if (gi->scene_bad_line) {
+        FAIL("%s line %u: size_step must be '<width>x<height>' (1..512, once), scene_aim "
+             "a percent (50..100, once) and scene_size "
+             "'<module>+0x<offset> 0x<old word> 0x<new word> fixed|dyn|fps[f]|handheld.w|"
+             "handheld.h|docked.w|docked.h[f][-<rank>/<ranks>] [note]' (a movz shifted by 0, "
+             "or by 16 with f, or 0 for a data word; at most %u)",
+             O2N_GAME_INFO_NAME, gi->scene_bad_line, O2N_SCENE_SITE_MAX);
+    }
+    for (uint32_t k = 0; k < gi->option_count; k++) {
+        bool chosen;
+        bool on = o2n_option_on(gi, cfg, k, &chosen);
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < gi->patch_count; i++) {
+            n += gi->patch[i].option == k + 1;
+        }
+        O2N_INFO("option %s: %s (%s), %u patch(es): %s", gi->option[k].name, on ? "on" : "off",
+                 chosen ? "settings" : "default", n, gi->option[k].label);
+    }
+    if (gi->romfs_hide_bad_line) {
+        FAIL("%s line %u: romfs_hide must be a path relative to the romfs folder ('dir/file', "
+             "no leading or trailing '/', no '.' or '..'), under %u bytes, at most %u lines",
+             O2N_GAME_INFO_NAME, gi->romfs_hide_bad_line, O2N_ROMFS_HIDE_LEN, O2N_ROMFS_HIDE_MAX);
+    }
+    if (gi->language_bad_line) {
+        FAIL("%s line %u: language must be a language code such as en-US (letters, digits "
+             "and '-', at most 7 bytes)",
+             O2N_GAME_INFO_NAME, gi->language_bad_line);
+    }
+    if (gi->game_log_bad_line) {
+        FAIL("%s line %u: game_log must be '<module>+0x<offset> 0x<first word> [note]' (at most "
+             "%u lines)",
+             O2N_GAME_INFO_NAME, gi->game_log_bad_line, O2N_GAME_LOG_MAX);
+    }
+    if (gi->probe_bad_line) {
+        FAIL("%s line %u: probe must be '<module>+0x<offset> 0x<word there> [note]' (at most "
+             "%u lines)",
+             O2N_GAME_INFO_NAME, gi->probe_bad_line, O2N_PROBE_MAX);
+    }
+    if (gi->probe_if_bad_line) {
+        FAIL("%s line %u: probe_if must be '<module>+0x<offset> <register><steps>[&0x<mask>] "
+             "<== != >= <> 0x<value>' (at most %u lines)",
+             O2N_GAME_INFO_NAME, gi->probe_if_bad_line, O2N_PROBE_MAX);
+    }
+    for (uint32_t i = 0; i < gi->probe_if_count; i++) {
+        const O2nPeekCond *c = &gi->probe_if[i];
+        bool found = false;
+        for (uint32_t k = 0; k < gi->probe_count && !found; k++) {
+            found = strcmp(gi->probe[k].module, c->at.module) == 0 &&
+                    gi->probe[k].offset == c->at.offset;
+        }
+        if (!found) {
+            FAIL("%s: probe_if %s+0x%x has no probe line at that place", O2N_GAME_INFO_NAME,
+                 c->at.module, c->at.offset);
+        }
+    }
+    if (gi->present_gate_bad_line) {
+        FAIL("%s line %u: present_gate must be '<module>+0x<offset> 0x<word there> w<n> [note]' "
+             "(one line)",
+             O2N_GAME_INFO_NAME, gi->present_gate_bad_line);
+    }
+    if (gi->present_gate_keep_bad_line) {
+        FAIL("%s line %u: present_gate_keep must list 16-digit compute shader keys (at most %u "
+             "in all) and needs a present_gate line",
+             O2N_GAME_INFO_NAME, gi->present_gate_keep_bad_line, O2N_PGATE_KEEP_MAX);
+    }
+    if (gi->scene_gpu_time_bad_line) {
+        FAIL("%s line %u: scene_gpu_time must be '<module>+0x<offset> 0x<word there> x<n> "
+             "[over <p>/<n> under <p>/<n> hold <p>] [note]' with x0 to x15, under < hold < "
+             "over (one line)",
+             O2N_GAME_INFO_NAME, gi->scene_gpu_time_bad_line);
+    }
+    /* The probe veneers: the probes, then the present gate and the scene GPU
+       time hook. */
+    memcpy(g_probes, gi->probe, gi->probe_count * sizeof(g_probes[0]));
+    g_probe_n = gi->probe_count;
+    g_gate_slot = O2N_PROBE_SLOTS;
+    g_load_slot = O2N_PROBE_SLOTS;
+    if (gi->has_present_gate) {
+        g_probes[g_probe_n] = gi->present_gate;
+        g_gate_slot = g_probe_n++;
+    }
+    if (gi->has_scene_gpu_time) {
+        g_probes[g_probe_n] = gi->scene_gpu_time;
+        g_load_slot = g_probe_n++;
+    }
+    if (gi->nvn_discard_bad_line) {
+        FAIL("%s line %u: nvn_discard_pool must be a pool slot, 1 to 7",
+             O2N_GAME_INFO_NAME, gi->nvn_discard_bad_line);
+    }
+    if (gi->texture_size_bad_line) {
+        FAIL("%s line %u: texture_size must be full, 2048, 1024 or 512", O2N_GAME_INFO_NAME,
+             gi->texture_size_bad_line);
+    }
+    if (gi->render_bad_line) {
+        FAIL("%s line %u: render must be <width>x<height>, each 16 to 4096", O2N_GAME_INFO_NAME,
+             gi->render_bad_line);
+    }
+    if (gi->floor_bad_line) {
+        FAIL("%s line %u: dynamic_floor must be <width>x<height>, each 16 to 4096",
+             O2N_GAME_INFO_NAME, gi->floor_bad_line);
+    }
+    if (gi->max_aniso_bad_line) {
+        FAIL("%s line %u: gpu_max_anisotropy must be 1, 2, 4, 8 or 16", O2N_GAME_INFO_NAME,
+             gi->max_aniso_bad_line);
+    }
+    if (gi->barrier_l2_bad_line) {
+        FAIL("%s line %u: gpu_barrier_l2 must be on, off or alternate", O2N_GAME_INFO_NAME,
+             gi->barrier_l2_bad_line);
+    }
+    if (gi->bind_cache_bad_line) {
+        FAIL("%s line %u: gpu_bind_cache must be off, on or alternate", O2N_GAME_INFO_NAME,
+             gi->bind_cache_bad_line);
+    }
+    if (gi->clear_skip_bad_line) {
+        FAIL("%s line %u: gpu_clear_skip must be on, off or alternate", O2N_GAME_INFO_NAME,
+             gi->clear_skip_bad_line);
+    }
+    if (gi->async_submit_bad_line) {
+        FAIL("%s line %u: gpu_async_submit must be on or off", O2N_GAME_INFO_NAME,
+             gi->async_submit_bad_line);
+    }
+    if (gi->tiled_cache_bad_line) {
+        FAIL("%s line %u: gpu_tiled_cache must be off, on or alternate", O2N_GAME_INFO_NAME,
+             gi->tiled_cache_bad_line);
+    }
+    if (gi->cached_pools_bad_line) {
+        FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
+             gi->cached_pools_bad_line);
+    }
+    if (gi->shader_swap_bad_line) {
+        FAIL("%s line %u: shader_swap must be '[@<option>] <key> <key> [note]' (an option "
+             "declared above, two different keys of 16 hex digits, at most %u lines)",
+             O2N_GAME_INFO_NAME, gi->shader_swap_bad_line, O2N_SHADER_SWAP_MAX);
+    }
+    if (gi->shader_depth_off_bad_line) {
+        FAIL("%s line %u: shader_depth_off must be '[@<option>] <key> [note]' (an option "
+             "declared above, a key of 16 hex digits no line above names, at most %u lines)",
+             O2N_GAME_INFO_NAME, gi->shader_depth_off_bad_line, O2N_SHADER_DEPTH_OFF_MAX);
+    }
+    if (gi->timestamps_bad_line) {
+        FAIL("%s line %u: gpu_timestamps must be ns or raw", O2N_GAME_INFO_NAME,
+             gi->timestamps_bad_line);
+    }
+    if (gi->dither_bad_line) {
+        FAIL("%s line %u: gpu_ordered_dither must be keep or flat", O2N_GAME_INFO_NAME,
+             gi->dither_bad_line);
+    }
+    if (gi->bisect_bad_line) {
+        FAIL("%s line %u: gpu_bisect takes 16-digit shader keys (256 in all), gpu_bisect_ms a "
+             "phase length of 100-60000 ms", O2N_GAME_INFO_NAME, gi->bisect_bad_line);
+    }
+    if (gi->stall_samples_bad_line) {
+        FAIL("%s line %u: stall_samples must be two whole seconds, 5 <= first < second <= "
+             "3600",
+             O2N_GAME_INFO_NAME, gi->stall_samples_bad_line);
+    }
+    if (gi->stall_dump_bad_line) {
+        FAIL("%s line %u: stall_dump must be '<module>+0x<offset> x<19..28><steps>:0x<size>' "
+             "(include/o2n/peek.h), at most %u lines",
+             O2N_GAME_INFO_NAME, gi->stall_dump_bad_line, O2N_PEEK_MAX);
+    }
+    snprintf(path, sizeof(path), "%s/%s", O2N_GAMES_DIR, game);
+    o2n_nvn_set_game_dir(path); /* the shader pack is read from here */
+    if (o2n_dump_discover(path, &g_b.dump, err, errsz) != 0) {
+        O2N_ERR("boot failed: %s", err);
+        goto fail;
+    }
+    O2N_INFO("exefs %s (version %u), romfs %s", g_b.dump.exefs, g_b.dump.exefs_version,
+             g_b.dump.romfs[0] ? g_b.dump.romfs : "(none)");
+    {
+        size_t len;
+        snprintf(path, sizeof(path), "%s/main.npdm", g_b.dump.exefs);
+        uint8_t *data = read_file(path, &len, 0);
+        if (!data) {
+            FAIL("cannot read %s", path);
+        }
+        char perr[128];
+        int prc = o2n_npdm_parse(data, len, &g_b.npdm, perr, sizeof(perr));
+        free(data);
+        if (prc != 0) {
+            FAIL("main.npdm: %s", perr);
+        }
+    }
+    const O2nNpdm *np = &g_b.npdm;
+    O2N_INFO("npdm \"%s\" program %016lx: %s, %s-bit, address space %u, main thread prio %u core "
+             "%u stack 0x%x, threads prio %u..%u cores %u..%u, system resource 0x%x",
+             np->name, (unsigned long)np->program_id, np->switch2 ? "Switch 2" : "Switch 1",
+             np->is_64bit ? "64" : "32", np->address_space, np->main_priority, np->main_core,
+             np->main_stack_size, np->highest_priority, np->lowest_priority, np->min_core,
+             np->max_core, np->system_resource);
+    if (!np->is_64bit) {
+        FAIL("32-bit programs are not supported");
+    }
+
+    /* 3. Module headers and layout. */
+    for (uint32_t k = 0; k < g_b.dump.module_count; k++) {
+        size_t len;
+        snprintf(path, sizeof(path), "%s/%s", g_b.dump.exefs, g_b.dump.modules[k]);
+        uint8_t *hdr = read_file(path, &len, O2N_NSO_HEADER_SIZE);
+        if (!hdr) {
+            FAIL("cannot read %s", path);
+        }
+        O2nNsoHeader h;
+        char perr[128];
+        int prc = o2n_nso_parse(hdr, O2N_NSO_HEADER_SIZE, len, &h, perr, sizeof(perr));
+        free(hdr);
+        if (prc != 0) {
+            FAIL("%s: %s", g_b.dump.modules[k], perr);
+        }
+        o2n_layout_add(&g_b.lay, g_b.dump.modules[k], &h);
+    }
+    const O2nModuleLayout *last = &g_b.lay.mod[g_b.lay.count - 1];
+    uint64_t modules_end = last->offset + last->size;
+    log_memory("before load");
+    o2n_logfile_pump();
+
+    /* 4. Load into the arena source. */
+    g_b.extra = O2N_ALIGN_UP(modules_end, O2N_HEAP_ALIGN);
+    rc = o2n_heap_set_extra(g_b.extra, &g_b.src);
+    if (R_FAILED(rc)) {
+        FAIL("heap for 0x%lx bytes of modules: 0x%x", (unsigned long)g_b.extra, rc);
+    }
+    g_b.heap = true;
+    memset((void *)(uintptr_t)g_b.src, 0, modules_end);
+    g_b.opt.scale_ticks = np->switch2;
+    g_b.opt.gate_entry = (uint64_t)(uintptr_t)&o2n_svc_trampoline;
+    uint64_t patch_words = 0;
+    for (uint32_t m = 0; m < g_b.lay.count; m++) {
+        O2nModuleLayout *ml = &g_b.lay.mod[m];
+        size_t len;
+        u64 t0 = armGetSystemTick();
+        snprintf(path, sizeof(path), "%s/%s", g_b.dump.exefs, ml->name);
+        uint8_t *file = read_file(path, &len, 0);
+        if (!file) {
+            FAIL("cannot read %s", path);
+        }
+        char perr[128];
+        int lrc = o2n_nso_load(&ml->hdr, file, len, (uint8_t *)(uintptr_t)(g_b.src + ml->offset),
+                               ml->size, perr, sizeof(perr));
+        free(file);
+        if (lrc != 0) {
+            FAIL("%s: %s", ml->name, perr);
+        }
+        char bid[33];
+        o2n_build_id_hex(ml->hdr.module_id, bid);
+        O2nRewriteStats st;
+        o2n_rewrite_scan((const uint32_t *)(uintptr_t)(g_b.src + ml->offset),
+                         ml->hdr.seg[0].size / 4, &g_b.opt, &st);
+        O2N_INFO("%-8s build %s at +0x%08lx size 0x%08lx: ret_pac %u nop %u rcpc %u lse %u svc "
+                 "%u tick %u (read+load+scan %lu ms)",
+                 ml->name, bid, (unsigned long)ml->offset, (unsigned long)ml->size,
+                 st.sites[O2N_SITE_RET_PAC], st.sites[O2N_SITE_NOP], st.sites[O2N_SITE_RCPC],
+                 st.sites[O2N_SITE_LSE], st.sites[O2N_SITE_SVC], st.sites[O2N_SITE_TICK],
+                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+        if (st.unsupported) {
+            FAIL("%s: %u instruction(s) the rewriter cannot translate; first %08x at text+0x%x",
+                 ml->name, st.unsupported, st.first_unsupported_insn, st.first_unsupported_off);
+        }
+        patch_words += st.patch_words;
+        o2n_logfile_pump();
+    }
+    patch_words += o2n_hook_reserve_words(g_o2n_gfx_hook_count);
+    patch_words += o2n_hook_reserve_words(g_o2n_movie_hook_count);
+    patch_words += o2n_hook_reserve_words(g_o2n_vdec_hook_count);
+    patch_words += o2n_hook_reserve_words(O2N_GAME_LOG_MAX);
+    patch_words += o2n_probe_reserve_words(O2N_PROBE_SLOTS);
+    patch_words += o2n_hook_reserve_words(1); /* memset (o2n/zerofill.h) */
+    /* The profile's code cave (o2n/patch.h), for every patch of module
+       "cave" whether its option is on or not, and 16-byte alignment. */
+    const uint32_t cave_bytes = o2n_cave_need(&gi->code, gi->patch, gi->patch_count);
+    if (cave_bytes > O2N_PATCH_CAVE_MAX) {
+        FAIL("%s: the patches and code lines of module cave need 0x%x bytes; at most 0x%x",
+             O2N_GAME_INFO_NAME, cave_bytes, O2N_PATCH_CAVE_MAX);
+    }
+    patch_words += cave_bytes ? cave_bytes / 4 + 4 : 0;
+    o2n_layout_finish(&g_b.lay, patch_words);
+    g_b.stack_size = O2N_ALIGN_UP(np->main_stack_size ? np->main_stack_size : 0x100000, 0x1000);
+    g_b.stack_src = g_b.src + g_b.lay.total_size;
+    uint64_t need = O2N_ALIGN_UP(g_b.lay.total_size + g_b.stack_size, O2N_HEAP_ALIGN);
+    if (need > g_b.extra) {
+        rc = o2n_heap_set_extra(need, NULL);
+        if (R_FAILED(rc)) {
+            FAIL("heap for patch area and stack (0x%lx bytes): 0x%x", (unsigned long)need, rc);
+        }
+        g_b.extra = need;
+    }
+    memset((void *)(uintptr_t)(g_b.src + modules_end), 0, need - modules_end);
+    /* Video recording: its buffer is set aside here, at the end of the
+       runtime's part of the heap, so the game's heap starts after it. The
+       graphics service hands it to am on the game's own am session, after
+       game entry (gfx_service.c record_start), when no cleanup() can shrink
+       the heap over it any more. */
+    if (cfg->video_capture) {
+        uint64_t with = g_b.extra + O2N_VIDEO_CAPTURE_BYTES;
+        rc = o2n_heap_set_extra(with, NULL);
+        if (R_FAILED(rc)) {
+            O2N_ERR("video_capture: no 0x%lx bytes for the recording buffer (0x%x); recording is "
+                    "off",
+                    (unsigned long)O2N_VIDEO_CAPTURE_BYTES, rc);
+        } else {
+            g_b.record = g_b.src + g_b.extra;
+            g_b.extra = with;
+            O2N_INFO("video_capture: 0x%lx bytes set aside for the recording buffer",
+                     (unsigned long)O2N_VIDEO_CAPTURE_BYTES);
+        }
+    }
+    O2N_INFO("arena 0x%lx bytes (patch area 0x%lx at +0x%lx), stack 0x%lx", (unsigned long)
+             g_b.lay.total_size, (unsigned long)g_b.lay.patch_size,
+             (unsigned long)g_b.lay.patch_offset, (unsigned long)g_b.stack_size);
+
+    /* 5. Rewrite and map. */
+    uint32_t self_rc;
+    Handle self = o2n_loader_self(&self_rc);
+    if (!self) {
+        FAIL("own process handle: 0x%x", self_rc);
+    }
+    int movie_hooks = 0;
+    int vdec_hooks = 0;
+    {
+        char rerr[160] = "";
+        u64 t0 = armGetSystemTick();
+        virtmemLock();
+        g_b.dst = (uint64_t)(uintptr_t)virtmemFindCodeMemory(g_b.lay.total_size, CODE_GUARD);
+        int wrc = g_b.dst ? 0 : -1;
+        O2nRewriteTarget t = {
+            .patch = (uint32_t *)(uintptr_t)(g_b.src + g_b.lay.patch_offset),
+            .patch_cap = g_b.lay.patch_size / 4,
+            .patch_addr = g_b.dst + g_b.lay.patch_offset,
+        };
+        for (uint32_t m = 0; m < g_b.lay.count && wrc == 0; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            t.text = (uint32_t *)(uintptr_t)(g_b.src + ml->offset);
+            t.text_words = ml->hdr.seg[0].size / 4;
+            t.text_addr = g_b.dst + ml->offset;
+            O2nRewriteStats st;
+            wrc = o2n_rewrite_apply(&t, &g_b.opt, &st, rerr, sizeof(rerr));
+            if (wrc != 0) {
+                char tmp[160];
+                snprintf(tmp, sizeof(tmp), "%s: %s", ml->name, rerr);
+                strcpy(rerr, tmp);
+            }
+        }
+        /* The SDK functions the nn::nifm profile hook calls (s2only.c). */
+        if (wrc == 0) {
+            O2nS2Nifm nifm = {find_sym(O2N_S2_NIFM_GENERAL_SERVICE, false),
+                              find_sym(O2N_S2_NIFM_CONVERT_V1, false)};
+            o2n_s2_nifm_set_sdk(&nifm);
+        }
+        /* Graphics hooks: after the rewrite, so they replace whatever it put
+           at a function's first instruction. The graphics table's stops for
+           nn::codec step aside when the runtime's decoder takes it over. */
+        bool hooked[64] = {false};
+        bool vdec_on = wrc == 0 && vdec_complete(false);
+        for (uint32_t i = 0; i < g_o2n_gfx_hook_count && vdec_on; i++) {
+            for (uint32_t j = 0; j < g_o2n_vdec_hook_count && !hooked[i]; j++) {
+                hooked[i] = strcmp(g_o2n_gfx_hooks[i].name, g_o2n_vdec_hooks[j].name) == 0;
+            }
+        }
+        for (uint32_t m = 0; m < g_b.lay.count && wrc == 0; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            int n = o2n_hook_install((uint8_t *)(uintptr_t)(g_b.src + ml->offset), ml->size,
+                                     &ml->hdr, g_b.dst + ml->offset, &t, g_o2n_gfx_hooks,
+                                     g_o2n_gfx_hook_count, hooked, rerr, sizeof(rerr));
+            if (n < 0) {
+                char tmp[160];
+                snprintf(tmp, sizeof(tmp), "%s: %s", ml->name, rerr);
+                strcpy(rerr, tmp);
+                wrc = -1;
+            } else if (n > 0) {
+                O2N_INFO("%-8s %d graphics hook(s) installed", ml->name, n);
+            }
+        }
+        for (uint32_t i = 0; i < g_o2n_gfx_hook_count && wrc == 0; i++) {
+            if (!hooked[i]) {
+                O2N_INFO("graphics hook %s: no module defines it", g_o2n_gfx_hooks[i].name);
+            }
+        }
+        /* The SDK's memset, for zero fills of lazy memory (o2n/zerofill.h):
+           the sdk module's, else the first module's that defines it, when its
+           first instruction is the cbz the hook takes over. */
+        for (int pass = 0; pass < 2 && wrc == 0 && !g_o2n_zero_fill.body; pass++) {
+            for (uint32_t m = 0; m < g_b.lay.count && !g_o2n_zero_fill.body; m++) {
+                const O2nModuleLayout *ml = &g_b.lay.mod[m];
+                if (pass == 0 && strcmp(ml->name, "sdk") != 0) {
+                    continue;
+                }
+                uint8_t *img = (uint8_t *)(uintptr_t)(g_b.src + ml->offset);
+                uint64_t off = o2n_hook_find(img, ml->size, &ml->hdr, "memset");
+                if (!off) {
+                    continue;
+                }
+                uint32_t first = o2n_rd32(img + off);
+                if (!o2n_zero_fill_entry_ok(first)) {
+                    O2N_INFO("%-8s memset begins with 0x%08x, not cbz x2: zero fills are not "
+                             "hooked",
+                             ml->name, first);
+                    pass = 2;
+                    break;
+                }
+                char why[96];
+                if (!o2n_hook_install_at(img, ml->hdr.seg[0].size, g_b.dst + ml->offset, &t, off,
+                                         0, (uint64_t)(uintptr_t)o2n_memset_entry, why,
+                                         sizeof(why))) {
+                    o2n_snprintf(rerr, sizeof(rerr), "%s memset: %s", ml->name, why);
+                    wrc = -1;
+                    break;
+                }
+                g_o2n_zero_fill.body = g_b.dst + ml->offset + off + 4;
+                O2N_INFO("%-8s memset hooked for zero fills of lazy memory", ml->name);
+            }
+        }
+        /* The movie decoder (movie.c): all or nothing. */
+        if (wrc == 0) {
+            movie_hooks = install_movie(&t, rerr, sizeof(rerr));
+            wrc = movie_hooks < 0 ? -1 : 0;
+        }
+        /* The nn::codec video decoder (vdec.c): all or nothing. */
+        if (wrc == 0) {
+            vdec_hooks = vdec_on ? install_vdec(&t, rerr, sizeof(rerr)) : 0;
+            if (!vdec_on) {
+                vdec_complete(true);
+            }
+            wrc = vdec_hooks < 0 ? -1 : 0;
+        }
+        /* The game's own debug print (game.ini game_log, o2n/gamelog.h), then
+           the probes: after the other hooks, checked against the code as
+           rewritten. */
+        for (uint32_t i = 0; i < gi->game_log_count && wrc == 0; i++) {
+            const O2nPatch *g = &gi->game_log[i];
+            if (o2n_patch_is_nro(g->module)) {
+                continue; /* ldr:ro installs it when the module loads */
+            }
+            wrc = install_at_entry("game_log", g, i, (uint64_t)(uintptr_t)o2n_game_log_entry,
+                                   false, gi, &t, rerr, sizeof(rerr));
+            if (wrc == 0) {
+                O2N_INFO("game_log %s+0x%x: the game's debug print goes to the log (%s)",
+                         g->module, g->offset, g->note[0] ? g->note : "no note");
+            }
+        }
+        for (uint32_t i = 0; i < g_probe_n && wrc == 0; i++) {
+            const O2nPatch *g = &g_probes[i];
+            if (o2n_patch_is_nro(g->module)) {
+                continue;
+            }
+            const char *what = i == g_gate_slot   ? "present_gate"
+                               : i == g_load_slot ? "scene_gpu_time"
+                                                  : "probe";
+            wrc = install_at_entry(what, g, i, (uint64_t)(uintptr_t)o2n_probe_entry, true, gi,
+                                   &t, rerr, sizeof(rerr));
+            if (wrc == 0) {
+                O2N_INFO("%s %s+0x%x: installed (%s)", what, g->module, g->offset,
+                         g->note[0] ? g->note : "no note");
+            }
+        }
+        /* Vibration: the Switch 2 SDK sends Joy-Con 2 vibration commands (hid
+           213 and 214) unless its "Nx compatible" mode is on, which only
+           nn::hid::EnableVibrationNxCompatibleMode turns on; a Switch 1's hid
+           has only the Nx commands (201, 206). The mode is one byte, set by
+           the detail setter; it is set here in the image, before the game
+           runs (the SDK's own call would go through the PLT, which the
+           game's rtld resolves only at entry). */
+        for (uint32_t m = 0; m < g_b.lay.count && wrc == 0; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            uint8_t *img = (uint8_t *)(uintptr_t)(g_b.src + ml->offset);
+            static const char k_vib[] = "_ZN2nn3hid6detail28SetVibrationNxCompatibleModeEb";
+            if (!o2n_hook_find(img, ml->size, &ml->hdr, k_vib)) {
+                continue;
+            }
+            uint64_t g = o2n_hook_setter_global(img, ml->size, ml->size, &ml->hdr, k_vib);
+            if (g) {
+                img[g] = 1;
+                g_vib_flag = g_b.dst + ml->offset + g;
+                O2N_INFO("%-8s vibration: Nx compatible mode on (flag at +0x%lx), so vibration "
+                         "uses the Switch 1 hid commands",
+                         ml->name, (unsigned long)g);
+            } else {
+                O2N_ERR("%-8s vibration: the Nx compatible mode setter has an unknown form; "
+                        "vibration will send Switch 2 hid commands",
+                        ml->name);
+            }
+        }
+        /* The profile's code cave: fresh zero words at the end of what the
+           patch area holds so far, 16-byte aligned. */
+        uint32_t *cave = NULL;
+        uint64_t cave_addr = 0;
+        if (wrc == 0 && cave_bytes) {
+            t.patch_used = O2N_ALIGN_UP(t.patch_used, 4);
+            if (t.patch_used + cave_bytes / 4 > t.patch_cap) {
+                o2n_snprintf(rerr, sizeof(rerr), "no room in the patch area for the cave (0x%x "
+                             "bytes)", cave_bytes);
+                wrc = -1;
+            } else {
+                cave = t.patch + t.patch_used;
+                cave_addr = t.patch_addr + t.patch_used * 4;
+                g_b.cave = cave_addr;
+                g_b.cave_size = cave_bytes;
+                memset(cave, 0, cave_bytes);
+                O2N_INFO("patch cave: 0x%x bytes at patch+0x%lx", cave_bytes,
+                         (unsigned long)(t.patch_used * 4));
+                if (gi->code.count) {
+                    O2N_INFO("patch cave: %u word(s) from code lines, %u branch(es)",
+                             gi->code.count, gi->code.branch_count);
+                }
+                t.patch_used += cave_bytes / 4;
+            }
+        }
+        /* Profile patches: last, so they are checked against the code as the
+           game will run it. Those of an option set that is off are left out;
+           the scene size words follow (o2n_patch_plan). */
+        static O2nPatch use[O2N_PATCH_USE_MAX];
+        O2nSceneChoice sc = {0};
+        uint32_t ns = 0;
+        o2n_scene_set_live_addr(o2n_nvn_live_addr());
+        int nplan = wrc == 0 ? o2n_patch_plan(gi, cfg, &sc, use, O2N_PATCH_USE_MAX, &ns, rerr,
+                                              sizeof(rerr))
+                             : 0;
+        uint32_t nuse = nplan > 0 ? (uint32_t)nplan : 0;
+        /* Patch words a probe sits on are in the image already (install_at_entry). */
+        nuse = drop_prewritten(use, nuse);
+        /* Those of modules loaded at run time go to the ldr:ro service. */
+        static O2nPatch nro_use[O2N_PATCH_USE_MAX];
+        int nnro = nplan > 0 ? o2n_patch_split_nro(use, &nuse, nro_use, O2N_PATCH_USE_MAX) : 0;
+        if (nnro > 0) {
+            g_b.nro_patches = nro_use;
+            g_b.nro_patch_count = (uint32_t)nnro;
+            O2N_INFO("profile: %d patch word(s) wait for modules loaded at run time", nnro);
+        }
+        int code_clash = nplan > 0 ? o2n_code_clash(&gi->code, use, nuse) : -1;
+        if (code_clash >= 0) {
+            o2n_snprintf(rerr, sizeof(rerr), "cave+0x%x (%s): a code line sets that word too",
+                         use[code_clash].offset, use[code_clash].note);
+            nplan = -1;
+        }
+        if (nplan < 0) {
+            wrc = -1;
+        } else if (sc.on) {
+            O2N_INFO("scene size: rendered at %ux%u, picture %ux%u (%s; the game's buffers "
+                     "are made for the picture), %u site word(s)",
+                     sc.rw, sc.rh, sc.pw, sc.ph,
+                     sc.upscaler ? "upscaled by the game" : "stretched by the runtime",
+                     (unsigned)ns);
+            if (sc.dyn) {
+                O2N_INFO("scene size: dynamic, aiming for %u fps, down to %ux%u; the game's "
+                         "resolution controller may fill %u%% of each frame (scene_aim)",
+                         sc.fps, sc.fw, sc.fh, (unsigned)sc.aim);
+            } else if (!o2n_scene_dynamic(gi)) {
+                O2N_INFO("scene size: fixed (the profile has no way to change it while the game "
+                         "runs: no dyn site, no ranked size and no scene_gpu_time)");
+            } else {
+                O2N_INFO("scene size: fixed (dynamic resolution needs dynamic = on, an fps "
+                         "limit and a floor below the render size)");
+            }
+        }
+        /* Branch words, now that every module and the cave have addresses. */
+        g_b.text = (BootText){cave_addr, cave_bytes};
+        if (wrc == 0 &&
+            o2n_patch_branches(use, nuse, boot_text, &g_b.text, rerr, sizeof(rerr)) < 0) {
+            wrc = -1;
+        }
+        /* The code lines' words and branches, before the patches of the
+           cave (which may not share a word with them). */
+        if (wrc == 0 && cave &&
+            o2n_code_place(&gi->code, cave, cave_bytes, boot_text, &g_b.text, rerr,
+                           sizeof(rerr)) < 0) {
+            wrc = -1;
+        }
+        bool patched[O2N_PATCH_USE_MAX] = {false};
+        if (wrc == 0 && cave &&
+            o2n_patch_apply((uint8_t *)cave, cave_bytes, 0, 0, O2N_PATCH_CAVE, use, nuse, patched,
+                            rerr, sizeof(rerr)) < 0) {
+            wrc = -1;
+        }
+        for (uint32_t m = 0; m < g_b.lay.count && wrc == 0; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            if (o2n_patch_apply((uint8_t *)(uintptr_t)(g_b.src + ml->offset), ml->hdr.seg[0].size,
+                                ml->hdr.seg[1].mem_off, ml->hdr.seg[1].size, ml->name, use, nuse,
+                                patched, rerr, sizeof(rerr)) < 0) {
+                wrc = -1;
+            }
+        }
+        for (uint32_t i = 0; i < nuse && wrc == 0; i++) {
+            if (!patched[i]) {
+                o2n_snprintf(rerr, sizeof(rerr), "patch %s+0x%x: the game has no module %s",
+                             use[i].module, use[i].offset, use[i].module);
+                wrc = -1;
+            }
+        }
+        if (wrc == 0) {
+            rc = svcMapProcessCodeMemory(self, g_b.dst, g_b.src, g_b.lay.total_size);
+        }
+        virtmemUnlock();
+        if (!g_b.dst) {
+            FAIL("no free code region for 0x%lx bytes", (unsigned long)g_b.lay.total_size);
+        }
+        if (wrc != 0) {
+            FAIL("rewrite: %s", rerr);
+        }
+        O2N_INFO("rewrite done: %zu patch words used of %zu (rewrite+map %lu ms)", t.patch_used,
+                 t.patch_cap, (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+        if (R_FAILED(rc)) {
+            FAIL("MapProcessCodeMemory(0x%lx, 0x%lx bytes): 0x%x", (unsigned long)g_b.dst,
+                 (unsigned long)g_b.lay.total_size, rc);
+        }
+        g_b.code_mapped = true;
+    }
+    /* Its worker thread: libnx's threadCreate takes virtmemLock, so after
+       the block above. */
+    if (movie_hooks > 0) {
+        o2n_movie_start();
+    }
+    if (vdec_hooks > 0) {
+        o2n_vdec_start();
+    }
+    for (uint32_t m = 0; m < g_b.lay.count; m++) {
+        const O2nModuleLayout *ml = &g_b.lay.mod[m];
+        rc = o2n_loader_protect_module(g_b.dst + ml->offset, &ml->hdr, ml->size);
+        if (R_FAILED(rc)) {
+            FAIL("permissions for %s: 0x%x", ml->name, rc);
+        }
+        O2N_INFO("mapped %-8s at 0x%lx", ml->name, (unsigned long)(g_b.dst + ml->offset));
+    }
+    rc = svcSetProcessMemoryPermission(self, g_b.dst + g_b.lay.patch_offset, g_b.lay.patch_size,
+                                       Perm_Rx);
+    if (R_FAILED(rc)) {
+        FAIL("permissions for the patch area: 0x%x", rc);
+    }
+
+    virtmemLock();
+    g_b.stack_dst = (uint64_t)(uintptr_t)virtmemFindStack(g_b.stack_size, STACK_GUARD);
+    rc = g_b.stack_dst ? svcMapMemory((void *)(uintptr_t)g_b.stack_dst,
+                                      (void *)(uintptr_t)g_b.stack_src, g_b.stack_size)
+                       : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    virtmemUnlock();
+    if (R_FAILED(rc)) {
+        FAIL("map game stack: 0x%x", rc);
+    }
+    g_b.stack_mapped = true;
+
+    /* Gate. */
+    o2n_gate_reset();
+    o2n_ipc_reset();
+    o2n_ro_setup(&g_b.opt);
+    o2n_ro_set_patches(g_b.nro_patches, g_b.nro_patch_count, boot_text, &g_b.text);
+    o2n_ro_set_entries(gi->game_log, gi->game_log_count, g_probes, g_probe_n);
+    o2n_ipc_set_language(gi->language);
+    o2n_ipc_set_readable(o2n_gate_readable);
+    o2n_ipc_set_writable(o2n_gate_writable);
+    o2n_ipc_set_scratch(o2n_gpu_arena_alloc, ipc_scratch_free);
+    o2n_ipc_set_commit(o2n_gate_commit);
+    o2n_ipc_set_clock(uptime_ms);
+    o2n_ipc_set_focus_hook(focus_changed);
+    if (gi->language[0]) {
+        O2N_INFO("%s: the game is told its language is %s (language)", O2N_GAME_INFO_NAME,
+                 gi->language);
+    }
+    o2n_stall_set_dumps(gi->stall_dump, gi->stall_dump_count);
+    o2n_game_log_set_peeks(gi->stall_dump, gi->stall_dump_count);
+    o2n_probe_set(g_probes, g_probe_n, gi->probe_if, gi->probe_if_count);
+    o2n_probe_set_gate(g_gate_slot, gi->present_gate_reg);
+    o2n_probe_set_load(g_load_slot, gi->scene_gpu_time_reg);
+    if (gi->has_scene_gpu_time) {
+        O2nSceneChoice dc;
+        bool dyn = o2n_scene_choice(gi, cfg, &dc) && dc.dyn;
+        O2nSceneGpuHold hold = {gi->scene_gpu_over, gi->scene_gpu_under, gi->scene_gpu_hold,
+                                gi->scene_gpu_over_n, gi->scene_gpu_under_n};
+        /* The budget is the rate the frames can be shown at: with the
+           present gate 1 in k refreshes, k at least the limit's (fps_limit
+           20 with max2 shows 30); while the game runs, the rate shown then
+           if that is lower (nvn_dk.c sgt_fps_now). */
+        uint32_t fps = dc.fps;
+        if (dyn && gi->has_present_gate) {
+            fps = 60u / o2n_pgate_k_min(dc.fps, gi->present_gate_kmax);
+        }
+        o2n_nvn_scene_gpu_time_setup(dyn ? fps : 0, dc.aim, &hold);
+        O2N_INFO("%s: scene GPU time at %s+0x%x (x%u): %s; hold: %s", O2N_GAME_INFO_NAME,
+                 gi->scene_gpu_time.module, gi->scene_gpu_time.offset, gi->scene_gpu_time_reg,
+                 dyn ? "the game's resolution controller gets the GPU time of the shown frames"
+                     : "left to the game (dynamic resolution is off)",
+                 hold.over_n ? "after the frames the controller acts on" : "none");
+    }
+    if (o2n_scene_live(gi)) {
+        /* The runtime's own resolution controller: the live scene size
+           starts at the render size; with dynamic resolution the scene GPU
+           time figure moves it (no hook: the controller is the runtime's). */
+        O2nSceneChoice lc;
+        bool dyn = o2n_scene_choice(gi, cfg, &lc) && lc.dyn;
+        o2n_nvn_live_setup(lc.rw, lc.rh, lc.fw, lc.fh, gi->scene_step_w, gi->scene_step_h, dyn);
+        if (dyn && !gi->has_scene_gpu_time) {
+            uint32_t fps = lc.fps;
+            if (gi->has_present_gate) {
+                fps = 60u / o2n_pgate_k_min(lc.fps, gi->present_gate_kmax);
+            }
+            o2n_nvn_scene_gpu_time_setup(fps, lc.aim, NULL);
+        }
+        if (dyn) {
+            O2N_INFO("%s: live scene size: from %ux%u down to %ux%u in %ux%u steps, by the "
+                     "runtime from the GPU time of the shown frames (aiming for %u fps, %u%% of "
+                     "each frame)",
+                     O2N_GAME_INFO_NAME, lc.rw, lc.rh, lc.fw, lc.fh, gi->scene_step_w,
+                     gi->scene_step_h, lc.fps, lc.aim);
+        } else {
+            O2N_INFO("%s: live scene size: %ux%u, fixed (dynamic resolution is off)",
+                     O2N_GAME_INFO_NAME, lc.rw, lc.rh);
+        }
+    }
+    if (gi->has_present_gate) {
+        o2n_nvn_pgate_setup(cfg->fps_limit, gi->present_gate_kmax, gi->present_gate_keep,
+                            gi->present_gate_keep_n);
+        uint32_t kmax = o2n_pgate_k_max(gi->present_gate_kmax);
+        uint32_t k = o2n_pgate_k_min(cfg->fps_limit, kmax);
+        O2N_INFO("%s: present gate at %s+0x%x (w%u): the runtime picks the frames shown, 1 in "
+                 "%u to 1 in %u (fps_limit %u)",
+                 O2N_GAME_INFO_NAME, gi->present_gate.module, gi->present_gate.offset,
+                 gi->present_gate_reg, k, kmax, cfg->fps_limit);
+        if (gi->present_gate_keep_n) {
+            O2N_INFO("%s: frames not shown run only copies, synchronisation, state and the %u "
+                     "compute shader(s) of present_gate_keep",
+                     O2N_GAME_INFO_NAME, gi->present_gate_keep_n);
+        }
+    }
+    o2n_stall_set_samples(gi->stall_sample_s[0], gi->stall_sample_s[1]);
+    o2n_nvn_set_discard_pool(gi->nvn_discard_pool);
+    o2n_nvn_set_barrier_l2(gi->barrier_l2);
+    o2n_nvn_set_bind_cache(gi->bind_cache);
+    if (gi->bind_cache != O2N_BIND_CACHE_OFF) {
+        O2N_INFO("%s: draws send only the graphics bindings that changed%s (gpu_bind_cache %s)",
+                 O2N_GAME_INFO_NAME,
+                 gi->bind_cache == O2N_BIND_CACHE_ON ? "" : ", in turns (alternate)",
+                 gi->bind_cache == O2N_BIND_CACHE_ON ? "on" : "alternate");
+    }
+    o2n_nvn_set_async_submit(!gi->async_submit_off);
+    if (gi->async_submit_off) {
+        O2N_INFO("%s: each submit, queue fence, queue wait and present waits for the service "
+                 "thread (gpu_async_submit off)",
+                 O2N_GAME_INFO_NAME);
+    }
+    o2n_nvn_set_clear_skip(gi->clear_skip);
+    if (gi->clear_skip != O2N_CLEAR_SKIP_ON) {
+        O2N_INFO("%s: repeated clears are %s (gpu_clear_skip %s)", O2N_GAME_INFO_NAME,
+                 gi->clear_skip == O2N_CLEAR_SKIP_OFF ? "sent" : "left out in turns (alternate)",
+                 gi->clear_skip == O2N_CLEAR_SKIP_OFF ? "off" : "alternate");
+    }
+    o2n_nvn_set_tiled_cache(gi->tiled_cache);
+    if (gi->tiled_cache != O2N_TILED_CACHE_OFF) {
+        O2N_INFO("%s: the game's tiled cache actions reach the GPU%s (gpu_tiled_cache %s)",
+                 O2N_GAME_INFO_NAME,
+                 gi->tiled_cache == O2N_TILED_CACHE_ON ? "" : ", in turns (alternate)",
+                 gi->tiled_cache == O2N_TILED_CACHE_ON ? "on" : "alternate");
+    }
+    o2n_nvn_set_cached_pools(gi->cached_pools);
+    O2N_INFO("%s: the game's CPU-cached memory pools are %s for the CPU in their GPU memory "
+             "blocks (gpu_cached_pools %s)",
+             O2N_GAME_INFO_NAME,
+             gi->cached_pools == O2N_CACHED_POOLS_CACHED ? "cached" : "uncached",
+             gi->cached_pools == O2N_CACHED_POOLS_CACHED ? "cached" : "uncached");
+    o2n_nvn_set_dither(gi->dither);
+    o2n_nvn_set_timestamps(gi->timestamps);
+    {
+        uint64_t from[O2N_SHADER_SWAP_MAX], to[O2N_SHADER_SWAP_MAX];
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < gi->shader_swap_count; i++) {
+            const O2nShaderSwap *sw = &gi->shader_swap[i];
+            bool on = !sw->option || o2n_option_on(gi, cfg, sw->option - 1u, NULL);
+            O2N_INFO("%s: shader %016lx %s %016lx%s%s%s", O2N_GAME_INFO_NAME,
+                     (unsigned long)sw->from, on ? "is loaded as" : "stays; not swapped for",
+                     (unsigned long)sw->to, sw->option ? " (option " : "",
+                     sw->option ? gi->option[sw->option - 1u].name : "", sw->option ? ")" : "");
+            if (on) {
+                from[n] = sw->from;
+                to[n++] = sw->to;
+            }
+        }
+        o2n_nvn_set_shader_swaps(from, to, n);
+    }
+    if (gi->shader_depth_off_count) {
+        uint64_t keys[O2N_SHADER_DEPTH_OFF_MAX];
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < gi->shader_depth_off_count; i++) {
+            const O2nShaderDepthOff *d = &gi->shader_depth_off[i];
+            if (!d->option || o2n_option_on(gi, cfg, d->option - 1u, NULL)) {
+                keys[n++] = d->key;
+            }
+        }
+        O2N_INFO("%s: %u of %u pixel shaders (shader_depth_off) are loaded without their "
+                 "depth output",
+                 O2N_GAME_INFO_NAME, n, gi->shader_depth_off_count);
+        o2n_nvn_set_shader_depth_off(keys, n);
+    }
+    if (gi->timestamps == O2N_TS_RAW) {
+        O2N_INFO("%s: GPU counter report timestamps stay in Switch 1 ticks, 614.4 a "
+                 "microsecond (gpu_timestamps raw)",
+                 O2N_GAME_INFO_NAME);
+    }
+    if (gi->bisect_n) {
+        o2n_nvn_set_bisect(gi->bisect, gi->bisect_n, gi->bisect_ms ? gi->bisect_ms : 2000);
+    }
+    if (gi->dither == O2N_DITHER_FLAT) {
+        O2N_INFO("%s: ordered-dither tables in shader constants are flattened: screen-door "
+                 "fades switch at half opacity (gpu_ordered_dither flat)",
+                 O2N_GAME_INFO_NAME);
+    }
+    /* The plain gpu_max_anisotropy line, or the lowest of the lines whose
+       option is on. */
+    uint32_t aniso = gi->max_aniso;
+    const char *aniso_opt = NULL;
+    for (uint32_t k = 0; k < gi->option_count; k++) {
+        uint32_t v = gi->max_aniso_opt[k];
+        if (v && (!aniso || v < aniso) && o2n_option_on(gi, cfg, k, NULL)) {
+            aniso = v;
+            aniso_opt = gi->option[k].name;
+        }
+    }
+    o2n_nvn_set_max_anisotropy(aniso);
+    o2n_nvn_set_texture_size(cfg->texture_size);
+    if (cfg->texture_size) {
+        O2N_INFO("settings: textures with mip levels are drawn at most %u pixels on a side "
+                 "(texture_size); the memory of their larger levels is given back",
+                 cfg->texture_size);
+    }
+    if (aniso) {
+        O2N_INFO("%s: samplers get at most %ux anisotropic filtering (gpu_max_anisotropy%s%s)",
+                 O2N_GAME_INFO_NAME, aniso, aniso_opt ? ", option " : "",
+                 aniso_opt ? aniso_opt : "");
+    }
+    if (gi->barrier_l2 != O2N_BARRIER_L2_OFF) {
+        O2N_INFO("%s: game barriers that invalidate texture or shader caches also flush the "
+                 "GPU's L2 cache%s (gpu_barrier_l2 %s)",
+                 O2N_GAME_INFO_NAME,
+                 gi->barrier_l2 == O2N_BARRIER_L2_ON ? "" : ", in turns (alternate)",
+                 gi->barrier_l2 == O2N_BARRIER_L2_ON ? "on" : "alternate");
+    }
+    if (gi->nvn_discard_pool) {
+        O2N_INFO("%s: NVN pool %u discards textures that are not render targets (a diagnostic: "
+                 "they are not drawn; nvn_discard_pool)",
+                 O2N_GAME_INFO_NAME, gi->nvn_discard_pool);
+    }
+    if (gi->stall_sample_s[0]) {
+        O2N_INFO("%s: stall samples %u s and %u s after the first frame (stall_samples)",
+                 O2N_GAME_INFO_NAME, gi->stall_sample_s[0], gi->stall_sample_s[1]);
+    }
+    memcpy(g_o2n_gate.svc_allowed, np->syscalls, sizeof(np->syscalls));
+    g_o2n_gate.scale_ticks = np->switch2;
+    g_o2n_gate.main_core = np->main_core >= 3 ? np->main_core % 3 : np->main_core;
+    g_o2n_gate.main_prio = np->main_priority;
+    for (uint32_t m = 0; m < g_b.lay.count && m < O2N_GATE_MAX_MODULES; m++) {
+        O2nGateModule *gm = &g_o2n_gate.modules[g_o2n_gate.module_count++];
+        o2n_strlcpy(gm->name, g_b.lay.mod[m].name, sizeof(gm->name));
+        gm->start = g_b.dst + g_b.lay.mod[m].offset;
+        gm->end = gm->start + g_b.lay.mod[m].size;
+    }
+    g_o2n_gate.modules_start = g_b.dst;
+    g_o2n_gate.modules_end = g_b.dst + g_b.lay.patch_offset;
+    O2nGateModule *hid = g_o2n_gate.hidden;
+    o2n_strlcpy(hid[0].name, "o2n", sizeof(hid[0].name));
+    hid[0].start = g_o2n_self_start;
+    hid[0].end = g_o2n_self_end;
+    o2n_strlcpy(hid[1].name, "patch", sizeof(hid[1].name));
+    hid[1].start = g_b.dst + g_b.lay.patch_offset;
+    hid[1].end = hid[1].start + g_b.lay.patch_size;
+    o2n_strlcpy(hid[2].name, "o2n-heap", sizeof(hid[2].name));
+    hid[2].start = o2n_heap_base();
+    hid[2].end = hid[2].start + O2N_LAUNCHER_HEAP + g_b.extra;
+    g_o2n_gate.hidden_count = 3;
+    g_o2n_gate.cave_start = g_b.cave;
+    g_o2n_gate.cave_end = g_b.cave + g_b.cave_size;
+    g_o2n_gate.heap_base = o2n_heap_base();
+    g_o2n_gate.heap_reserve = O2N_LAUNCHER_HEAP + g_b.extra;
+    g_o2n_gate.svc_trace = cfg->svc_trace;
+    g_o2n_gate.ipc_trace = cfg->ipc_trace;
+    g_o2n_gate.retry_stop = cfg->retry_stop;
+    O2N_INFO("game stack at 0x%lx, game heap starts 0x%lx into the heap", (unsigned long)
+             g_b.stack_dst, (unsigned long)g_o2n_gate.heap_reserve);
+    log_memory("after map");
+    log_heap_layout(g_o2n_gate.heap_reserve);
+
+    if (cfg->boot_stop == O2N_STOP_MAP) {
+        O2N_INFO("boot_stop = map: everything mapped; undoing");
+        cleanup();
+        log_memory("after unmap");
+        o2n_summary_write("Map test passed (boot_stop = map).");
+        o2n_logfile_close();
+        return 0;
+    }
+
+    /* The game's RomFS, from the dump on the SD card (fsp-srv 200). */
+    const char *hide[O2N_ROMFS_HIDE_MAX];
+    for (uint32_t i = 0; i < gi->romfs_hide_count; i++) {
+        hide[i] = gi->romfs_hide[i];
+    }
+    if (o2n_romfs_start(g_b.dump.romfs, hide, gi->romfs_hide_count)) {
+        /* Ranges of RomFS files served from movies.pack (o2n/romfs.h). */
+        char ovl[O2N_PATH_MAX];
+        if (snprintf(ovl, sizeof(ovl), "%s/%s/%s", O2N_GAMES_DIR, game, O2N_ROVL_NAME) <
+            (int)sizeof(ovl)) {
+            o2n_romfs_overlay_start(ovl);
+        }
+    }
+    o2n_logfile_pump();
+
+    /* Lazy memory for the game's heap (o2n/commit.h). */
+    if (gi->mem_bad_line) {
+        O2N_ERR("game.ini line %u: invalid memory setting; the default is used",
+                gi->mem_bad_line);
+    }
+    if (gi->memory == O2N_MEMORY_LAZY) {
+        uint32_t shift = 10;
+        while ((1u << (shift - 10)) < gi->lazy_chunk_kib) {
+            shift++;
+        }
+        if (!o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift)) {
+            O2N_ERR("lazy memory is not available; the game gets the real heap");
+        } else {
+            o2n_reclaim_own();
+        }
+    } else {
+        O2N_INFO("memory = real: the game gets the real heap");
+    }
+    o2n_logfile_pump();
+
+    /* 6. Enter. */
+    int prio = np->main_priority;
+    int core = g_o2n_gate.main_core;
+    Handle th;
+    g_game_boot.entry = g_b.dst + g_b.lay.mod[0].offset;
+    rc = svcCreateThread(&th, (void *)(uintptr_t)&o2n_game_entry, &g_game_boot,
+                         (void *)(uintptr_t)(g_b.stack_dst + g_b.stack_size), prio, core);
+    if (R_FAILED(rc)) {
+        FAIL("create game main thread (prio %d core %d): 0x%x", prio, core, rc);
+    }
+    g_game_boot.thread_handle = th;
+    u64 game_tid = 0;
+    svcGetThreadId(&game_tid, th);
+    o2n_stall_set_main(game_tid);
+    O2N_INFO("entering %s at 0x%lx (thread handle 0x%x, id %lu, prio %d, core %d), uptime %lu "
+             "ms",
+             g_b.lay.mod[0].name, (unsigned long)g_game_boot.entry, th, (unsigned long)game_tid,
+             prio, core, (unsigned long)(armTicksToNs(armGetSystemTick()) / 1000000ULL));
+    o2n_summary_write("Game entered but the runtime did not write a final report "
+                      "(hang, or the app was closed). See last.log.");
+    o2n_logfile_pump();
+    o2n_logfile_set_mirror(NULL);
+    if (hooks && hooks->release_display) {
+        hooks->release_display();
+    }
+    /* Graphics: needs the applet (resource user ID) and sm, so before both
+       close. After the boot console is gone, because it shares the window. */
+    g_o2n_gfx.overlay = cfg->overlay;
+    g_o2n_gfx.fps_limit = cfg->fps_limit;
+    g_o2n_gfx.docked_output = cfg->docked_output;
+    g_o2n_gfx.upscale = o2n_present_upscale(gi, cfg);
+    if (g_o2n_gfx.upscale) {
+        O2N_INFO("present: %s for pictures smaller than the screen (the runtime's upscaler; "
+                 "the 2D engine's stretch if its self-check fails)",
+                 o2n_up_label(g_o2n_gfx.upscale));
+    }
+    g_o2n_gfx.scene_upscale = o2n_scene_upscale(gi, cfg);
+    if (g_o2n_gfx.scene_upscale) {
+        O2N_INFO("present: %s in place of the game's stretch of its scene to the picture "
+                 "(the game's own stretch if the upscaler's self-check fails)",
+                 o2n_up_label(g_o2n_gfx.scene_upscale));
+    } else if (gi->scene_upscale && !gi->upscale_group[0]) {
+        O2N_ERR("game.ini: scene_upscale without an upscale group: it does nothing");
+    }
+    g_o2n_gfx.diagnostics = cfg->diagnostics;
+    g_o2n_gfx.draw_timing = cfg->draw_timing;
+    g_o2n_gfx.draw_dump_sticks = cfg->draw_dump_sticks;
+    g_o2n_gfx.record_buf = g_b.record;
+    if (o2n_gfx_service_start()) {
+        o2n_logfile_pump();
+        o2n_nvn_selftest();
+        o2n_logfile_pump();
+    }
+    /* The game opens appletOE itself. While the runtime's libnx applet was
+       open, the game's request failed with sm OutOfSessions (hardware runs
+       3-5). With ours closed first, the probe below and the game got a
+       session at once (run 6).
+       For an NSO libnx defers closing the applet to process exit; mode 2
+       closes it now. leave() opens it again to exit through am. */
+    boot_wd_start();
+    boot_step("SaltyNX and the clocks");
+    o2n_saltynx_find();
+    handheld_clocks(gi);   /* needs sm, which closes below */
+    o2n_nvn_clocks_open(); /* needs sm, which closes below */
+    boot_step("closing the launcher's applet");
+    __nx_applet_exit_mode = 2;
+    appletExit();
+    boot_step("waiting for a free appletOE session");
+    probe_applet_free();
+    boot_step("closing sm");
+    /* The game connects to sm: itself, and the application's single session
+       slot must be free for that. The launcher needs no new service from
+       here on. */
+    smExit();
+    boot_step("the limits at game entry");
+    log_limits("at game entry");
+    {
+        u64 hr = 0;
+        svcGetInfo(&hr, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0);
+        O2N_INFO("heap region start at game entry: 0x%lx (launcher base 0x%lx)",
+                 (unsigned long)hr, (unsigned long)o2n_heap_base());
+    }
+    boot_step("starting the game thread");
+    o2n_gate_note_thread(th);
+    o2n_stall_arm();
+    rc = svcStartThread(th);
+    boot_wd_stop();
+    if (R_FAILED(rc)) {
+        O2N_ERR("start game main thread: 0x%x", rc);
+        o2n_summary_write("Could not start the game thread; see last.log.");
+        leave();
+    }
+    supervise(th);
+    return 0; /* not reached */
+
+fail: {
+    char summary[300];
+    snprintf(summary, sizeof(summary), "Boot failed: %s", err);
+    cleanup();
+    o2n_summary_write(summary);
+    o2n_logfile_close();
+    return -1;
+}
+}
+
+void o2n_on_launcher_crash(void)
+{
+    o2n_summary_write("The Ounce2NX runtime itself crashed; see last.log.");
+    o2n_logfile_close();
+}

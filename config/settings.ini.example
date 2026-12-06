@@ -1,0 +1,48 @@
+# Example game settings. The settings app writes this file itself as
+#   sdmc:/switch/ounce2nx/games/<folder>/settings.ini
+# Unknown keys and invalid values are ignored (the default is used).
+# The comment above each key says what it does (docs/usage.md lists the main ones).
+
+version = 3
+# off | error | info | debug | trace (off: no log files)
+log_level = off
+# off | first | all
+svc_trace = off
+# off | first | all
+ipc_trace = off
+# selftest | map | run
+boot_stop = run
+# Stop the game after this many failures in a row of one IPC command it keeps
+# retrying; off = never.
+retry_stop = off
+# on: a status strip at the bottom of the screen over the game's picture
+# (frames, activity, the newest log lines); off: the game's picture only.
+overlay = off
+# on: holding Capture records video. The runtime sets 96 MiB of the game's
+# memory aside for the recording at every start; off: nothing is set aside.
+video_capture = off
+# The render resolution in both modes: 1280x720 or a 16:9 size below it that
+# the game offers (another value: the largest offered size not above it).
+render = 1280x720
+# none: everything is drawn at the render resolution and stretched to the
+# screen; or one of the game's upscalers (such as fsr1), which upscales the
+# 3D scene to 1280x720 and draws the text at 1280x720. Without the line:
+# the upscaler the game's profile turns on by default, else none.
+# upscaling = none
+# on: lower the 3D scene, as far as dynamic_floor, to hold fps_limit.
+dynamic = on
+dynamic_floor = 640x360
+# Not in the settings app. 720: the console scales the 1280x720 picture to
+# the TV when docked; 1080: the runtime stretches it to 1920x1080 itself.
+# docked_output = 720
+# off: the game's own frame rate; 20 to 60: at most that many frames a second.
+# Also the frame rate dynamic resolution aims for; with off, it stays off.
+fps_limit = 30
+# on: rendering diagnostics (pass summaries, command captures, readback and
+# screen dumps in the log folder) on fixed frames. Each stops the game for
+# seconds; off: none.
+diagnostics = off
+# The player's choice for one of the game's option sets (its game.ini option
+# lines), one line each: option = <name> on|off. Without a line, the game's
+# default applies.
+# option = example_set off

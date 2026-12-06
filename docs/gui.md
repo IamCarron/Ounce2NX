@@ -1,0 +1,74 @@
+# The desktop app
+
+The desktop app takes a game from your dump to a title on the console and
+copies everything to the SD card. It runs on Linux, and on Windows in WSL2.
+
+## AppImage
+
+`Ounce2NX-x86_64.AppImage` needs nothing else installed: it carries the
+source of its own version, that version's prebuilt tools and a Python for
+the shader extractor. At its first start it installs them into
+`~/.local/share/ounce2nx/` and runs from there.
+
+It needs a graphics driver with OpenGL, glibc 2.35 or newer (Ubuntu 22.04
+and later) and FUSE. Without FUSE, start it with
+`--appimage-extract-and-run`. Optional: `ffmpeg` (movies), `gio` with
+gvfs-mtp (USB copies), and zenity or kdialog for file dialogs (without one,
+paths are typed).
+
+On Windows it runs in WSL2 with Ubuntu. See the
+[README](../README.md#windows-wsl2) for the packages and memory settings.
+
+To run a build from source instead: `make gui`, then
+`build/gui/ounce2nx-gui` ([building.md](building.md)).
+
+## The pages
+
+- **Setup**: what this PC has, and what is missing with how to get it. Choose
+  your keyset here. **Where files go** sets the output folder (titles and
+  packs) and the work folder (where shader packs are built).
+- **Games**: the game profiles. **New game…** adds a game without a profile
+  from a dump folder or a `.nup` file. A game's page shows its steps:
+  1. **Game dump**: your dump folder, holding `base/` and/or
+     `updates/<version>/`, each with `exefs` and `romfs`. A dump of another
+     update than the profile's is refused. **Extract a NUP…** writes a dump
+     folder out of a `.nup` file.
+  2. **Title (NSP)**: builds the title with the runtime. **Choose an icon…**
+     takes any picture and converts it.
+  3. **Game modules**: only for games that load code at run time. Copy the
+     game, install the title, let it run for a minute (without a shader pack
+     the screen stays black), then **Fetch the modules**.
+  4. **Shader pack**: extracts, translates and compiles the game's shaders.
+     **Stop** and **Continue** pick up where it stopped.
+  5. **Copy to the console**: what was copied, and what changed since.
+     **Copy what changed** sends only that.
+
+  **Handheld clocks** (before the title) picks the clocks the game asks for
+  in handheld mode. **Movie pack** (after the shader pack) re-encodes movies
+  larger or faster than the size and frame rate you choose (needs ffmpeg).
+- **Console**: how files reach the SD card (Wi-Fi with an FTP app, USB, or a
+  card folder), a connection test, fetching logs, and copying the settings
+  app. To copy the files yourself: [usage.md](usage.md#copying-by-hand).
+- **Activity**: what the tools printed. IP addresses, console serials and
+  title IDs are hidden, so it can be shared.
+- **Settings**: shader pack builds. **Threads**: processes at once (default:
+  every CPU thread but two). **Memory**: GiB the compiles may use (default:
+  the free memory minus 2 GiB). **Best of two**: also builds each shader a
+  second way and keeps the better one; much slower, for a very small gain,
+  off by default.
+
+After copying, install `sdmc:/switch/ounce2nx/install/<Name>.nsp` with an
+NSP installer. A title with a new icon or name may keep the old one on the
+home screen until the icon cache is emptied (the settings app, **System**).
+
+The app's settings are kept in `~/.config/ounce2nx/desktop.ini`.
+
+## Prebuilt tools
+
+A release carries the AppImage and the prebuilt tools it contains: the
+runtime, the settings app, hacBrewPack, npdmtool, nacptool, uam and the
+shader translator with its own .NET runtime. The release workflow
+(`.github/workflows/release.yml`) builds them on Ubuntu 22.04 and tests the
+AppImage there and on Debian, Fedora and Arch Linux. It runs for a pushed
+`v*` tag (a draft release) and by hand. See
+[building.md](building.md#release-builds).
