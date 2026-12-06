@@ -6,11 +6,11 @@ dumps. Each game gets its own installable NSP.
 The game's code runs directly on the Switch 1. Ounce2NX fills in what the
 Switch 1 is missing and converts the game's shaders for its GPU.
 
-## Games
+## Games (work in progress)
 
 - Pokopia
 - Mario Tennis Fever
-- Fast Fusion (work in progress)
+- Fast Fusion
 
 Other games are untested.
 
