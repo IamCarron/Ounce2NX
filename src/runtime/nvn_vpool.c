@@ -885,15 +885,22 @@ bool o2n_nvn_vtex(DkImage *img, const DkImageLayout *l, uint32_t slot, uint64_t 
  * unverified. So, once they pass the boot self-test, a game pool's blocks
  * are plain, and their memory gets image mappings here: the block's own
  * nvmap handle, mapped as generic 16Bx2 at the block's first block-linear
- * texture and again at its first depth texture, whose pages get their kind
- * as in a virtual pool's depth range. No compressible mapping, and none at
- * all for a block without textures. Service thread. */
+ * texture and again at its first depth texture of each page kind, whose
+ * pages get that kind as in a virtual pool's depth range. One depth mapping
+ * per kind, so a page that depth textures of two kinds share has both
+ * kinds (Fast Fusion after a race: a Z16 target after a live Z24S8 one in
+ * its last page, the GPU faulted when one mapping gave the page Z16). No
+ * compressible mapping, and none at all for a block without textures.
+ * Service thread. */
+#define XIMG_DEPTH_N 6 /* deko3d's depth kinds: Z16, S8Z24, S8, Z24S8, ZF32, ZF32_X24S8 */
 struct NvnXImg {
     NvMap map;       /* own: an nvmap handle of its own (not the block's) */
     uint32_t handle; /* the nvmap handle mapped */
     bool own;
     uint64_t size;
-    uint64_t gpu[XR_N]; /* 0: not mapped yet */
+    uint64_t generic;                /* the block-linear mapping (0: not mapped yet) */
+    uint64_t depth[XIMG_DEPTH_N];    /* the depth mappings, in the order made (0: none) */
+    uint8_t depth_kind[XIMG_DEPTH_N]; /* the page kind each one gives */
     bool gpu_cached;
 };
 
@@ -910,7 +917,7 @@ static uint32_t block_nvmap_handle(DkMemBlock mb, const void *cpu, uint64_t size
     return m->has_init && m->size == size && m->cpu_addr == cpu ? m->handle : 0;
 }
 
-static uint32_t g_ximg_made, g_ximg_depth;
+static uint32_t g_ximg_made, g_ximg_depth, g_ximg_kinds2;
 uint8_t g_nvn_ximg_test;
 uint8_t g_nvn_ximg_offpage;
 
@@ -961,23 +968,32 @@ struct NvnXImg *o2n_nvn_ximg_create(uint32_t slot, DkMemBlock mb, uint8_t *cpu, 
 /* Which of x's image mappings holds GPU address addr (its name, NULL for
    none) and how far into the mapping it lies; with near, the mapping
    nearest to addr and its distance instead. The GPU fault report. */
+#define XIMG_MAPS (1 + XIMG_DEPTH_N)
+
+/* x's mapping i: 0 the block-linear one, then the depth ones (0: none). */
+static uint64_t ximg_gpu(const struct NvnXImg *x, int i)
+{
+    return i == 0 ? x->generic : x->depth[i - 1];
+}
+
 const char *o2n_nvn_ximg_find(const struct NvnXImg *x, uint64_t addr, uint64_t *off, bool near)
 {
     const char *name = NULL;
     uint64_t best = UINT64_MAX;
-    for (int i = 0; x && i < XR_N; i++) {
-        uint64_t g = x->gpu[i];
+    for (int i = 0; x && i < XIMG_MAPS; i++) {
+        uint64_t g = ximg_gpu(x, i);
+        const char *what = k_xr_name[i == 0 ? XR_GENERIC : XR_DEPTH];
         if (!g) {
             continue;
         }
         if (addr >= g && addr - g < x->size) {
             *off = addr - g;
-            return k_xr_name[i];
+            return what;
         }
         uint64_t d = addr < g ? g - addr : addr - (g + x->size) + 1;
         if (near && d < best) {
             best = d;
-            name = k_xr_name[i];
+            name = what;
         }
     }
     if (name) {
@@ -991,10 +1007,11 @@ void o2n_nvn_ximg_destroy(struct NvnXImg *x)
     if (!x) {
         return;
     }
-    for (int i = 0; i < XR_N; i++) {
-        if (x->gpu[i] && g_as) {
-            o2n_nvn_gone_note(0, x->gpu[i], x->size);
-            unmap_at(x->gpu[i]);
+    for (int i = 0; i < XIMG_MAPS; i++) {
+        uint64_t g = ximg_gpu(x, i);
+        if (g && g_as) {
+            o2n_nvn_gone_note(0, g, x->size);
+            unmap_at(g);
         }
     }
     if (x->own) {
@@ -1062,7 +1079,7 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
     if (kind == KIND_PITCH) {
         gpu = pitch_gpu + off;
     } else if (kind == KIND_GENERIC) {
-        if (!x->gpu[XR_GENERIC]) {
+        if (!x->generic) {
             iova_t iova = 0;
             Result rc = nvAddressSpaceMap(g_as, x->handle, x->gpu_cached, NvKind_Generic_16BX2,
                                           &iova);
@@ -1073,10 +1090,10 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
                 o2n_nv_out_of_memory("a mapping for block-linear images");
                 return false;
             }
-            x->gpu[XR_GENERIC] = iova;
+            x->generic = iova;
             o2n_nvn_space_note(O2N_SPACE_XGENERIC, slot, iova, x->size);
         }
-        gpu = x->gpu[XR_GENERIC] + off;
+        gpu = x->generic + off;
     } else {
         if (g_nvn_vp_rekind == 2) {
             ONCE("NVN: a depth texture (page kind 0x%x) in memory pool %u cannot get its kind "
@@ -1084,7 +1101,19 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
                  kind, slot);
             return false;
         }
-        if (!x->gpu[XR_DEPTH]) {
+        /* The depth mapping of this kind: each kind has its own, made at
+           its first texture. */
+        int d = 0;
+        while (d < XIMG_DEPTH_N && x->depth[d] && x->depth_kind[d] != kind) {
+            d++;
+        }
+        if (d == XIMG_DEPTH_N) {
+            ONCE("NVN: memory pool %u: a depth texture of page kind 0x%x after %d other kinds in "
+                 "one block; it is not drawn",
+                 slot, kind, XIMG_DEPTH_N);
+            return false;
+        }
+        if (!x->depth[d]) {
             iova_t iova = 0;
             Result rc = nvAddressSpaceMap(g_as, x->handle, x->gpu_cached, NvKind_Generic_16BX2,
                                           &iova);
@@ -1094,13 +1123,21 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
                 o2n_nv_out_of_memory("a mapping for depth images");
                 return false;
             }
-            x->gpu[XR_DEPTH] = iova;
+            x->depth[d] = iova;
+            x->depth_kind[d] = (uint8_t)kind;
             o2n_nvn_space_note(O2N_SPACE_XDEPTH, slot, iova, x->size);
+            if (d == 1 && !g_ximg_kinds2++) {
+                O2N_INFO("NVN: memory pool %u: depth textures of page kinds 0x%x and 0x%x in one "
+                         "block: each kind gets a depth mapping of its own",
+                         slot, x->depth_kind[0], kind);
+            }
         }
-        /* The whole pages under the texture get its kind in the depth
-           mapping only (the pitch and generic mappings keep theirs). A page
-           another depth texture shares takes the later one's kind, as with
-           deko3d's own image mappings, which round the same way. */
+        uint64_t dgpu = x->depth[d];
+        /* The whole pages under the texture get its kind in its kind's
+           depth mapping only (the pitch, generic and other depth mappings
+           keep theirs). A page another depth texture of the same kind
+           shares keeps that kind; one of another kind lies in another
+           mapping. */
         uint64_t lo = off & ~(uint64_t)(O2N_VMAP_PAGE - 1);
         uint64_t n = (off + size - lo + O2N_VMAP_PAGE - 1) & ~(uint64_t)(O2N_VMAP_PAGE - 1);
         n = n < x->size - lo ? n : x->size - lo;
@@ -1110,7 +1147,7 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
                       "mapping",
                       slot, (unsigned long)off);
         }
-        Result rc = nvAddressSpaceModify(g_as, x->gpu[XR_DEPTH], lo, n, (NvKind)kind);
+        Result rc = nvAddressSpaceModify(g_as, dgpu, lo, n, (NvKind)kind);
         if (R_FAILED(rc)) {
             ONCE("NVN: memory pool %u: giving 0x%lx bytes at 0x%lx page kind 0x%x failed: 0x%x; "
                  "the depth texture is not drawn",
@@ -1123,17 +1160,17 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
                      slot, (unsigned long)off, kind);
         }
         /* Each kind change, for a GPU fault in a depth mapping. */
-        kind_note(slot, x->gpu[XR_DEPTH], lo, n, off, size, kind);
+        kind_note(slot, dgpu, lo, n, off, size, kind);
         static uint32_t kinds_noted;
         if (kinds_noted < 1024) {
             kinds_noted++;
             O2N_INFO("NVN: memory pool %u: depth mapping at 0x%lx (0x%lx bytes): +0x%lx..+0x%lx "
                      "got page kind 0x%x for a depth texture at +0x%lx (0x%lx bytes), submit %lu",
-                     slot, (unsigned long)x->gpu[XR_DEPTH], (unsigned long)x->size,
+                     slot, (unsigned long)dgpu, (unsigned long)x->size,
                      (unsigned long)lo, (unsigned long)(lo + n), kind, (unsigned long)off,
                      (unsigned long)size, (unsigned long)o2n_nvn_submits_all());
         }
-        gpu = x->gpu[XR_DEPTH] + off;
+        gpu = dgpu + off;
     }
     return carrier_place(img, gpu, kind);
 }

@@ -4667,7 +4667,8 @@ static uint32_t tex_init(NvnCall *c)
        whole pages it lies in, in their depth mapping only (nvn_vpool.c),
        once the boot self-test found such a texture working
        (g_nvn_ximg_offpage). A depth texture of another kind in the same
-       page would give that page its own kind. */
+       page lies in that kind's own depth mapping, so the page keeps both
+       kinds. */
     bool off_page = (t->off & (align - 1)) != 0;
     uint8_t offpage_ok = __atomic_load_n(&g_nvn_ximg_offpage, __ATOMIC_ACQUIRE);
     if (off_page && (align != O2N_VMAP_PAGE || (t->off & 0x1FF) ||
