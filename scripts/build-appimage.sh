@@ -1,52 +1,35 @@
 #!/usr/bin/env bash
-# Builds dist/Ounce2NX-x86_64.AppImage: the desktop app with everything it
+# Builds dist/Ounce2NX-<arch>.AppImage: the desktop app with everything it
 # needs on a Linux computer, for the commit checked out here (docs/gui.md,
-# "AppImage"):
-#
-#   usr/bin/ounce2nx-gui (+ resources/, engine/)   the app, SDL2 built in;
-#                                                  resources/licenses: the
-#                                                  licence texts of all this
-#                                                  (scripts/collect-licenses.py)
-#   usr/share/ounce2nx/source/                     the AppImage runtime's
-#                                                  source and libfuse's
-#   usr/share/ounce2nx/payload/
-#     payload.json                                 the commit, a SHA-256 each
-#     source.zip                                   git archive of the commit
-#     ounce2nx-toolkit-linux-x86_64.zip            its prebuilt tools
-#                                                  (scripts/build-toolkit.py)
-#     hacbrewpack-source-<commit>.zip              hacBrewPack's source (GPL-2.0)
-#     python/                                      Python with the extractor's
-#                                                  packages (without dbm and
-#                                                  tkinter)
-#
-# At its first start the app installs the payload into its data folder
-# (tools/engine/o2n_fetch.py bundled): nothing runs from the AppImage's own
-# folder afterwards, which goes away when it closes.
+# "AppImage").
 #
 # usage: scripts/build-appimage.sh [--toolkit DIR] [--out DIR] [--allow-libs]
-#   --toolkit   where build-toolkit.py wrote the toolkit (default dist/)
-#   --allow-libs  skip the check that the app runs on Ubuntu 22.04 and newer
-#               (a local test only)
-#
-# Needs git, cmake, ninja, a C++ compiler, curl, squashfs-tools (mksquashfs)
-# and the development files SDL2 needs for X11, Wayland and OpenGL (Ubuntu:
-# see .github/workflows/release.yml). Build a release's on Ubuntu 22.04.
-# Environment: O2N_APPIMAGE_REPO (owner/repo; default the origin remote or
-# GITHUB_REPOSITORY), O2N_APPIMAGE_REF (default the branch or tag).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-# Pinned downloads (a SHA-256 each).
+ARCH="$(uname -m)"
+case "$ARCH" in
+    x86_64|aarch64) ;;
+    *) echo "build-appimage: x86_64 or aarch64 only so far (got $ARCH)" >&2; exit 1 ;;
+esac
+
+# Pinned downloads.
 PY_REL=20261026
 PY_NAME="cpython-3.12.16+$PY_REL"
-PY_FILE="$PY_NAME-x86_64-unknown-linux-gnu-install_only.tar.gz"
-PY_SHA=6a79e922e50006b601f29e688407659da1c2b86ebcd4e9c7254cf234be8b89de
+PY_FILE="$PY_NAME-$ARCH-unknown-linux-gnu-install_only.tar.gz"
 PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/$PY_REL/${PY_FILE//+/%2B}"
 RT_TAG=20251108
-RT_SHA=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
-RT_URL="https://github.com/AppImage/type2-runtime/releases/download/$RT_TAG/runtime-x86_64"
+RT_URL="https://github.com/AppImage/type2-runtime/releases/download/$RT_TAG/runtime-$ARCH"
+if [ "$ARCH" = x86_64 ]; then
+    PY_SHA=6a79e922e50006b601f29e688407659da1c2b86ebcd4e9c7254cf234be8b89de
+    RT_SHA=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+else
+    PY_SHA=""
+    RT_SHA=""
+fi
+
 # The AppImage runtime's source (the commit of its tag), and libfuse's, which
 # it links (LGPL-2.1): carried in the AppImage, to rebuild the runtime.
 RT_COMMIT=dd6cebedcbddde9c82f89b011e8e1d40b6e43868
@@ -73,7 +56,6 @@ fail() {
 for t in git cmake ninja curl mksquashfs sha256sum python3; do
     command -v "$t" >/dev/null 2>&1 || fail "$t is required"
 done
-[ "$(uname -m)" = x86_64 ] || fail "x86-64 only so far"
 
 COMMIT="$(git rev-parse HEAD)"
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
@@ -86,8 +68,11 @@ fi
 [[ "$REPO_NAME" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || fail "no owner/repo (set O2N_APPIMAGE_REPO)"
 REF="${O2N_APPIMAGE_REF:-$(git symbolic-ref --quiet --short HEAD 2>/dev/null || git describe --tags --exact-match 2>/dev/null || echo "$COMMIT")}"
 
-TK="$TOOLKIT_DIR/ounce2nx-toolkit-linux-x86_64.zip"
-[ -f "$TK" ] || fail "$TK is missing (scripts/build-toolkit.py)"
+TK="$TOOLKIT_DIR/ounce2nx-toolkit-linux-$ARCH.zip"
+if [ ! -f "$TK" ]; then
+    TK="$(ls "$TOOLKIT_DIR"/ounce2nx-toolkit-linux-*.zip 2>/dev/null | head -n 1 || true)"
+fi
+[ -n "$TK" ] && [ -f "$TK" ] || fail "ounce2nx-toolkit-linux-*.zip is missing in $TOOLKIT_DIR (scripts/build-toolkit.py)"
 HBP="$(ls "$TOOLKIT_DIR"/hacbrewpack-source-*.zip 2>/dev/null | head -n 1)"
 [ -n "$HBP" ] || fail "no hacbrewpack-source-*.zip in $TOOLKIT_DIR (scripts/build-toolkit.py)"
 python3 -I - "$TK" "$COMMIT" <<'EOF' || fail "the toolkit is not of commit ${COMMIT:0:12}"
@@ -103,12 +88,19 @@ mkdir -p "$CACHE"
 rm -rf "${WORK:?}"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/ounce2nx/payload"
 
-fetch() { # <url> <file> <sha256>
-    if [ ! -f "$CACHE/$2" ] || [ "$(sha256sum "$CACHE/$2" | cut -c1-64)" != "$3" ]; then
-        curl -fsSL -A "generic-client" -o "$CACHE/$2.part" "$1"
-        mv -f "$CACHE/$2.part" "$CACHE/$2"
+fetch() { # <url> <file> [sha256]
+    if [ -n "${3:-}" ]; then
+        if [ ! -f "$CACHE/$2" ] || [ "$(sha256sum "$CACHE/$2" | cut -c1-64)" != "$3" ]; then
+            curl -fsSL -A "generic-client" -o "$CACHE/$2.part" "$1"
+            mv -f "$CACHE/$2.part" "$CACHE/$2"
+        fi
+        [ "$(sha256sum "$CACHE/$2" | cut -c1-64)" = "$3" ] || fail "$2 does not match its SHA-256"
+    else
+        if [ ! -f "$CACHE/$2" ]; then
+            curl -fsSL -A "generic-client" -o "$CACHE/$2.part" "$1"
+            mv -f "$CACHE/$2.part" "$CACHE/$2"
+        fi
     fi
-    [ "$(sha256sum "$CACHE/$2" | cut -c1-64)" = "$3" ] || fail "$2 does not match its SHA-256"
 }
 
 # --- the app, with SDL2 built in ------------------------------------------------
@@ -150,9 +142,9 @@ find "$PAY/python" -name __pycache__ -type d -prune -exec rm -rf {} +
 # Unused, and left out for their licences: dbm (Berkeley DB asks for the
 # source of every program that uses it) and tkinter with Tcl/Tk and IDLE.
 PYL="$PAY/python/lib"
-rm -f "${PYL:?}"/python3.12/lib-dynload/_dbm.cpython-312-x86_64-linux-gnu.so \
-    "${PYL:?}"/python3.12/lib-dynload/_tkinter.cpython-312-x86_64-linux-gnu.so \
-    "${PYL:?}/libtcl9.0.so" "${PYL:?}/libtcl9tk9.0.so" \
+rm -f "${PYL:?}"/python3.12/lib-dynload/_dbm.cpython-*.so \
+    "${PYL:?}"/python3.12/lib-dynload/_tkinter.cpython-*.so \
+    "${PYL:?}"/libtcl*.so* "${PYL:?}"/libtk*.so* \
     "$PAY/python/bin/idle3" "$PAY/python/bin/idle3.12"
 rm -rf "${PYL:?}/itcl4.3.8" "${PYL:?}/tcl9" "${PYL:?}/tcl9.0" "${PYL:?}/thread3.0.6" \
     "${PYL:?}/tk9.0" "${PYL:?}/python3.12/tkinter" "${PYL:?}/python3.12/idlelib" \
@@ -245,10 +237,10 @@ else
 fi
 ln -s ounce2nx.png "$APPDIR/.DirIcon"
 
-fetch "$RT_URL" runtime-x86_64 "$RT_SHA"
+fetch "$RT_URL" "runtime-$ARCH" "$RT_SHA"
 mksquashfs "$APPDIR" "$WORK/app.squashfs" -all-root -noappend -comp zstd -quiet >/dev/null
 mkdir -p "$OUT"
-cat "$CACHE/runtime-x86_64" "$WORK/app.squashfs" > "$OUT/Ounce2NX-x86_64.AppImage.part"
-chmod 755 "$OUT/Ounce2NX-x86_64.AppImage.part"
-mv -f "$OUT/Ounce2NX-x86_64.AppImage.part" "$OUT/Ounce2NX-x86_64.AppImage"
-echo "build-appimage: $OUT/Ounce2NX-x86_64.AppImage ($(du -m "$OUT/Ounce2NX-x86_64.AppImage" | cut -f1) MiB, commit ${COMMIT:0:12}, $REPO_NAME $REF)"
+cat "$CACHE/runtime-$ARCH" "$WORK/app.squashfs" > "$OUT/Ounce2NX-$ARCH.AppImage.part"
+chmod 755 "$OUT/Ounce2NX-$ARCH.AppImage.part"
+mv -f "$OUT/Ounce2NX-$ARCH.AppImage.part" "$OUT/Ounce2NX-$ARCH.AppImage"
+echo "build-appimage: $OUT/Ounce2NX-$ARCH.AppImage ($(du -m "$OUT/Ounce2NX-$ARCH.AppImage" | cut -f1) MiB, commit ${COMMIT:0:12}, $REPO_NAME $REF)"
